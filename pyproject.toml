@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "ecommerce-behavior-lakehouse"
 version = "1.0.0"
-description = "Hybrid Medallion Lakehouse (DuckDB/Polars + PySpark) & Leakage-Free ML System for 7-Month Multi-Category E-Commerce Behavior Data (~411M events)"
+description = "Hệ thống Hybrid Medallion Lakehouse (DuckDB/Polars + PySpark) & Machine Learning chống rò rỉ dữ liệu cho 7 tháng hành vi thương mại điện tử (~411 triệu sự kiện)"
 readme = "README.md"
 requires-python = ">=3.11,<3.13"
 license = { text = "MIT" }

@@ -16,7 +16,7 @@ from ecom_lakehouse.quality.validator import compile_dq_summary
 
 app = typer.Typer(
     name="ecom",
-    help="Multi-Category E-Commerce Behavior Lakehouse & Leakage-Free ML CLI",
+    help="Công cụ dòng lệnh cho Hệ thống Lakehouse & ML Hành Vi Thương Mại Điện Tử Đa Danh Mục",
     no_args_is_help=True,
 )
 console = Console()
@@ -28,20 +28,20 @@ def _parse_months(months_arg: str, available_ids: list[str]) -> list[str]:
     requested = [m.strip() for m in months_arg.split(",") if m.strip()]
     invalid = [m for m in requested if m not in available_ids]
     if invalid:
-        raise typer.BadParameter(f"Unknown months: {invalid}. Valid options: {available_ids}")
+        raise typer.BadParameter(f"Tháng không hợp lệ: {invalid}. Danh sách hỗ trợ: {available_ids}")
     return requested
 
 
 @app.command()
 def download(
-    months: str = typer.Option("2019-10", help="Comma-separated YYYY-MM list or 'all'."),
-    source: str = typer.Option("rees46", help="'rees46' (live 16.46 GB mirror) or 'synthetic' (fast 7-month dev data)."),
-    n_users: int = typer.Option(3500, help="Number of users when source='synthetic'."),
-    n_products: int = typer.Option(500, help="Number of products when source='synthetic'."),
-    force: bool = typer.Option(False, help="Overwrite existing bronze files."),
-    data_root: Path | None = typer.Option(None, help="Override DATA_ROOT directory."),
+    months: str = typer.Option("2019-10", help="Danh sách tháng YYYY-MM cách nhau bởi dấu phẩy hoặc 'all'."),
+    source: str = typer.Option("rees46", help="'rees46' (mirror trực tiếp 16.46 GB) hoặc 'synthetic' (dữ liệu mô phỏng 7 tháng)."),
+    n_users: int = typer.Option(3500, help="Số người dùng mô phỏng khi source='synthetic'."),
+    n_products: int = typer.Option(500, help="Số sản phẩm mô phỏng khi source='synthetic'."),
+    force: bool = typer.Option(False, help="Ghi đè các file Bronze đã tồn tại."),
+    data_root: Path | None = typer.Option(None, help="Ghi đè thư mục DATA_ROOT."),
 ) -> None:
-    """Download compressed monthly .csv.gz files or generate synthetic 7-month Bronze data."""
+    """Tải file nén .csv.gz từng tháng từ REES46 hoặc sinh bộ dữ liệu mô phỏng 7 tháng."""
     settings, cfg = load_settings(data_root=data_root)
     if source.lower() == "synthetic":
         generate_synthetic_lakehouse(settings, cfg, n_users=n_users, n_products=n_products, force=force)
@@ -55,11 +55,11 @@ def download(
 
 @app.command("build-silver")
 def build_silver_cmd(
-    months: str = typer.Option("all", help="Comma-separated YYYY-MM list or 'all'."),
-    force: bool = typer.Option(False, help="Rebuild existing Silver partitions."),
-    data_root: Path | None = typer.Option(None, help="Override DATA_ROOT directory."),
+    months: str = typer.Option("all", help="Danh sách tháng YYYY-MM cách nhau bởi dấu phẩy hoặc 'all'."),
+    force: bool = typer.Option(False, help="Chạy lại các phân vùng Silver đã tồn tại."),
+    data_root: Path | None = typer.Option(None, help="Ghi đè thư mục DATA_ROOT."),
 ) -> None:
-    """Run out-of-core DuckDB Bronze -> Silver Parquet ETL + Data Quality Gate."""
+    """Chạy ETL out-of-core DuckDB Bronze -> Silver Parquet và Cổng kiểm định dữ liệu (DQ)."""
     settings, cfg = load_settings(data_root=data_root)
     selected_ids = _parse_months(months, [m.id for m in cfg.months])
     build_all_silver(settings, cfg, month_ids=selected_ids, force=force)
@@ -68,9 +68,9 @@ def build_silver_cmd(
 
 @app.command("build-gold")
 def build_gold_cmd(
-    data_root: Path | None = typer.Option(None, help="Override DATA_ROOT directory."),
+    data_root: Path | None = typer.Option(None, help="Ghi đè thư mục DATA_ROOT."),
 ) -> None:
-    """Aggregate Silver Parquet partitions into Gold Analytics Marts."""
+    """Tổng hợp các phân vùng Silver Parquet thành 8 bảng Gold Analytics Marts."""
     settings, cfg = load_settings(data_root=data_root)
     compile_dq_summary(settings, cfg)
     build_gold_marts(settings, cfg)
@@ -78,39 +78,39 @@ def build_gold_cmd(
 
 @app.command("train-segmentation")
 def train_seg_cmd(
-    data_root: Path | None = typer.Option(None, help="Override DATA_ROOT directory."),
+    data_root: Path | None = typer.Option(None, help="Ghi đè thư mục DATA_ROOT."),
 ) -> None:
-    """Train user-level RFM + Behavioral K-Means and compute Segment Migration Matrix."""
+    """Huấn luyện phân khúc khách hàng cấp người dùng (RFM + K-Means) và Ma trận chuyển dịch."""
     settings, cfg = load_settings(data_root=data_root)
     train_user_segmentation(settings, cfg)
 
 
 @app.command("train-purchase")
 def train_purchase_cmd(
-    rebuild_features: bool = typer.Option(False, help="Force rebuild temporal purchase datasets."),
-    data_root: Path | None = typer.Option(None, help="Override DATA_ROOT directory."),
+    rebuild_features: bool = typer.Option(False, help="Tạo lại toàn bộ bảng đặc trưng theo cửa sổ thời gian."),
+    data_root: Path | None = typer.Option(None, help="Ghi đè thư mục DATA_ROOT."),
 ) -> None:
-    """Train leakage-free Next-30-Day Purchase Propensity (LightGBM + LogReg + SHAP + PSI)."""
+    """Huấn luyện mô hình dự báo mua hàng 30 ngày tới chống rò rỉ (LightGBM + LogReg + SHAP + PSI)."""
     settings, cfg = load_settings(data_root=data_root)
     train_purchase_propensity(settings, cfg, rebuild_features=rebuild_features)
 
 
 @app.command("train-recommender")
 def train_rec_cmd(
-    rebuild_features: bool = typer.Option(False, help="Force rebuild recommender interaction tables."),
-    data_root: Path | None = typer.Option(None, help="Override DATA_ROOT directory."),
+    rebuild_features: bool = typer.Option(False, help="Tạo lại ma trận tương tác cho hệ thống gợi ý."),
+    data_root: Path | None = typer.Option(None, help="Ghi đè thư mục DATA_ROOT."),
 ) -> None:
-    """Train & evaluate Hybrid Recommender (Item-Item BM25 + SVD + Cold-Start Router)."""
+    """Huấn luyện và đánh giá hệ thống gợi ý lai (Item-Item BM25 + SVD + Cold-Start Router)."""
     settings, cfg = load_settings(data_root=data_root)
     train_and_evaluate_recommender(settings, cfg, rebuild_features=rebuild_features)
 
 
 @app.command("train-all")
 def train_all_cmd(
-    rebuild_features: bool = typer.Option(False, help="Force rebuild all feature tables."),
-    data_root: Path | None = typer.Option(None, help="Override DATA_ROOT directory."),
+    rebuild_features: bool = typer.Option(False, help="Tạo lại toàn bộ bảng đặc trưng trước khi huấn luyện."),
+    data_root: Path | None = typer.Option(None, help="Ghi đè thư mục DATA_ROOT."),
 ) -> None:
-    """Run all 3 core ML pipelines sequentially."""
+    """Chạy tuần tự cả 3 đường ống huấn luyện ML cốt lõi."""
     settings, cfg = load_settings(data_root=data_root)
     train_user_segmentation(settings, cfg)
     train_purchase_propensity(settings, cfg, rebuild_features=rebuild_features)
@@ -119,41 +119,41 @@ def train_all_cmd(
 
 @app.command("export-colab-bundle")
 def export_colab_cmd(
-    data_root: Path | None = typer.Option(None, help="Override DATA_ROOT directory."),
+    data_root: Path | None = typer.Option(None, help="Ghi đè thư mục DATA_ROOT."),
 ) -> None:
-    """Generate all 4 PySpark Colab notebooks and package sample data bundle for Google Colab."""
+    """Sinh bộ 5 notebook (4 PySpark Colab + 1 Local EDA) và đóng gói dữ liệu mẫu lên Colab."""
     from ecom_lakehouse.colab_sync import export_colab_bundle
 
     settings, cfg = load_settings(data_root=data_root)
     bundle_dir = export_colab_bundle(settings, cfg)
-    console.print(f"[bold green]✓ Colab bundle exported to:[/bold green] {bundle_dir}")
+    console.print(f"[bold green]✓ Đã xuất gói Google Colab tại:[/bold green] {bundle_dir}")
 
 
 @app.command()
 def smoke(
-    n_users: int = typer.Option(3500, help="Synthetic users across 7 months."),
-    n_products: int = typer.Option(500, help="Synthetic catalog products."),
-    data_root: Path | None = typer.Option(None, help="Override DATA_ROOT directory."),
+    n_users: int = typer.Option(3500, help="Số người dùng mô phỏng qua 7 tháng."),
+    n_products: int = typer.Option(500, help="Số sản phẩm trong danh mục mô phỏng."),
+    data_root: Path | None = typer.Option(None, help="Ghi đè thư mục DATA_ROOT."),
 ) -> None:
-    """Run a complete 7-month synthetic end-to-end pipeline smoke test (Bronze -> Silver -> Gold -> 3 Models)."""
+    """Chạy trọn luồng kiểm thử 7 tháng mô phỏng (Bronze -> Silver -> Gold -> 3 Mô Hình ML)."""
     settings, cfg = load_settings(data_root=data_root)
-    console.rule("[bold cyan]1/5 Generating 7-Month Synthetic Bronze Dataset[/bold cyan]")
+    console.rule("[bold cyan]1/5 Sinh Bộ Dữ Liệu Bronze Mô Phỏng 7 Tháng[/bold cyan]")
     generate_synthetic_lakehouse(settings, cfg, n_users=n_users, n_products=n_products, force=True)
 
-    console.rule("[bold cyan]2/5 Running DuckDB Out-of-Core Bronze -> Silver ETL + DQ Gate[/bold cyan]")
+    console.rule("[bold cyan]2/5 Chạy ETL DuckDB Out-of-Core Bronze -> Silver & Kiểm Định DQ[/bold cyan]")
     build_all_silver(settings, cfg, force=True)
     compile_dq_summary(settings, cfg)
 
-    console.rule("[bold cyan]3/5 Building Gold Analytics Marts[/bold cyan]")
+    console.rule("[bold cyan]3/5 Tổng Hợp 8 Bảng Gold Analytics Marts[/bold cyan]")
     build_gold_marts(settings, cfg)
 
-    console.rule("[bold cyan]4/5 Training 3 Leakage-Free Core ML Systems[/bold cyan]")
+    console.rule("[bold cyan]4/5 Huấn Luyện Bộ 3 Mô Hình ML Chống Rò Rỉ Dữ Liệu[/bold cyan]")
     train_user_segmentation(settings, cfg)
     train_purchase_propensity(settings, cfg, rebuild_features=True)
     train_and_evaluate_recommender(settings, cfg, rebuild_features=True)
 
-    console.rule("[bold green]5/5 Smoke Pipeline Completed Successfully![/bold green]")
-    console.print(f"Data & artifacts saved under: [bold]{settings.data_root}[/bold]")
+    console.rule("[bold green]5/5 Hoàn Tất Trọn Luồng Smoke Pipeline![/bold green]")
+    console.print(f"Dữ liệu và mô hình đã được lưu tại: [bold]{settings.data_root}[/bold]")
 
 
 if __name__ == "__main__":

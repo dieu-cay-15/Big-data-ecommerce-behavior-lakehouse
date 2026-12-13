@@ -31,7 +31,7 @@ def _mk_nb(cells: list[tuple[str, str]]) -> nbf.NotebookNode:
 
 
 SPARK_SETUP_CELL = """\
-# Install Java 17 + PySpark + LightGBM (runs cleanly on Google Colab & Kaggle)
+# Cài đặt Java 17 + PySpark + LightGBM (chạy ổn định trên Google Colab & Kaggle)
 import os, sys, subprocess
 
 def ensure_pkg(pkg):
@@ -45,9 +45,9 @@ if "google.colab" in sys.modules:
     ensure_pkg("polars>=1.15.0")
     from google.colab import drive
     drive.mount("/content/drive", force_remount=False)
-    print("✓ Google Drive mounted & Java 17 + PySpark ready.")
+    print("✓ Đã gắn kết Google Drive và cài xong Java 17 + PySpark.")
 else:
-    print("Running outside Google Colab — ensure JAVA_HOME and pyspark are configured.")
+    print("Đang chạy ngoài Google Colab — hãy đảm bảo đã cấu hình JAVA_HOME và pyspark.")
 """
 
 SPARK_SESSION_CELL = """\
@@ -517,19 +517,19 @@ def generate_pyspark_notebooks(project_root: Path) -> list[Path]:
         )),
         ("code", (
             "from pathlib import Path\n\n"
-            "# === USER CONFIGURATION ===\n"
-            "RUN_MODE = 'SAMPLE_DRIVE'    # Options: 'SAMPLE_DRIVE' | 'SINGLE_MONTH' | 'FULL_7M_STREAMING'\n"
-            "SAVE_SILVER_TO_DRIVE = True  # Persists Silver ZSTD Parquet (~10-12 GB for 7M) on Drive for instant resume (set False on free 15GB Drive)\n"
+            "# === CẤU HÌNH CHẠY ===\n"
+            "RUN_MODE = 'SAMPLE_DRIVE'    # Tùy chọn: 'SAMPLE_DRIVE' | 'SINGLE_MONTH' | 'FULL_7M_STREAMING'\n"
+            "SAVE_SILVER_TO_DRIVE = True  # Lưu tầng Silver ZSTD Parquet (~10-12 GB cho 7 tháng) lên Drive để không phải chạy lại khi Colab reset (đặt False nếu dùng Drive miễn phí 15GB)\n"
             "DRIVE_PROJECT_DIR = Path('/content/drive/MyDrive/ecommerce_lakehouse_colab')\n"
             "LOCAL_TMP_BRONZE = Path('/content/tmp_bronze')\n"
             "SILVER_ROOT = (DRIVE_PROJECT_DIR / 'silver') if SAVE_SILVER_TO_DRIVE else Path('/content/silver')\n"
-            "print(f'Mode={RUN_MODE} | Silver={SILVER_ROOT} | Drive Output={DRIVE_PROJECT_DIR}')"
+            "print(f'Chế độ={RUN_MODE} | Tầng Silver={SILVER_ROOT} | Đầu ra Drive={DRIVE_PROJECT_DIR}')"
         )),
         ("code", SPARK_SETUP_CELL),
         ("code", SPARK_SESSION_CELL),
         ("code", BRONZE_TO_SILVER_FN_CELL),
         ("code", (
-            "# Stream-download & process selected months without exhausting Drive quota\n"
+            "# Tải streaming & xử lý từng tháng để không tràn ổ đĩa cục bộ của Colab\n"
             "LOCAL_TMP_BRONZE.mkdir(parents=True, exist_ok=True)\n"
             "SILVER_ROOT.mkdir(parents=True, exist_ok=True)\n"
             "DQ_DIR = DRIVE_PROJECT_DIR / 'gold' / 'dq_reports'\n"
@@ -544,34 +544,34 @@ def generate_pyspark_notebooks(project_root: Path) -> list[Path]:
             "    target_specs = MONTH_SPECS[:1] if RUN_MODE == 'SINGLE_MONTH' else MONTH_SPECS\n"
             "    for m_id, stem in target_specs:\n"
             "        if (SILVER_ROOT / f'year_month={m_id}' / '_SUCCESS').exists():\n"
-            "            print(f'✓ Silver {m_id} already exists, skipping download')\n"
+            "            print(f'✓ Phân vùng Silver {m_id} đã tồn tại, bỏ qua tải lại')\n"
             "            continue\n"
             "        gz = LOCAL_TMP_BRONZE / f'{stem}.csv.gz'\n"
             "        url = f'{MIRROR_BASE}/{stem}.csv.gz'\n"
-            "        print(f'↓ Streaming {m_id} from {url}...')\n"
+            "        print(f'↓ Đang tải streaming tháng {m_id} từ {url}...')\n"
             "        subprocess.check_call(['curl', '-L', '-C', '-', '-sS', '-o', str(gz), url])\n"
             "        process_month_pyspark(m_id, stem, gz, SILVER_ROOT, DQ_DIR)\n"
-            "        gz.unlink(missing_ok=True)  # Free Colab ephemeral SSD immediately\n"
+            "        gz.unlink(missing_ok=True)  # Giải phóng ngay SSD tạm của Colab\n"
         )),
-        ("md", "## Step 2: Build Gold Analytics Marts (Spark SQL)"),
+        ("md", "## Bước 2: Tổng Hợp Bảng Gold Analytics Marts (Spark SQL)"),
         ("code", GOLD_MARTS_SPARK_CELL),
-        ("md", "## Step 3: User-Level RFM + PySpark MLlib K-Means (1 Row = 1 Unique User)"),
+        ("md", "## Bước 3: Phân Khúc Khách Hàng RFM + PySpark MLlib K-Means (1 Dòng = 1 User Duy Nhất)"),
         ("code", RFM_KMEANS_SPARK_CELL),
-        ("md", "## Step 4: PySpark MLlib Implicit ALS Recommender & Leakage-Free Temporal GBT"),
+        ("md", "## Bước 4: Hệ Thống Gợi Ý PySpark MLlib Implicit ALS & Dự Báo Mua Hàng Temporal GBT"),
         ("code", ALS_AND_GBT_SPARK_CELL),
     ])
 
     # Modular Notebook 01: Bronze -> Silver
     nb01 = _mk_nb([
-        ("md", "# 01 — PySpark Bronze-to-Silver ETL & Automated Data Quality Gate\n\nMirror chính xác hợp đồng Silver Parquet của DuckDB local cho chạy full-scale trên Kaggle / Colab."),
+        ("md", "# 01 — ETL PySpark Bronze → Silver & Cổng Kiểm Định Dữ Liệu (DQ Gate)\n\nTương thích 1-1 với lược đồ Silver Parquet của DuckDB cục bộ, tối ưu chạy quy mô lớn trên Google Colab / Kaggle."),
         ("code", SPARK_SETUP_CELL),
         ("code", SPARK_SESSION_CELL),
         ("code", BRONZE_TO_SILVER_FN_CELL),
         ("code", (
             "from pathlib import Path\n"
             "DRIVE_PROJECT_DIR = Path('/content/drive/MyDrive/ecommerce_lakehouse_colab')\n"
-            "BRONZE_DIR = DRIVE_PROJECT_DIR / 'sample_data'  # or /content/tmp_bronze for full REES46 stream\n"
-            "SILVER_ROOT = Path('/content/silver')\n"
+            "BRONZE_DIR = DRIVE_PROJECT_DIR / 'sample_data'  # hoặc /content/tmp_bronze khi tải streaming từ REES46\n"
+            "SILVER_ROOT = DRIVE_PROJECT_DIR / 'silver'\n"
             "DQ_DIR = DRIVE_PROJECT_DIR / 'gold' / 'dq_reports'\n"
             "for m_id, stem in MONTH_SPECS:\n"
             "    gz = BRONZE_DIR / f'{stem}.csv.gz'\n"
@@ -582,13 +582,13 @@ def generate_pyspark_notebooks(project_root: Path) -> list[Path]:
 
     # Modular Notebook 02: Gold Marts & User-Level RFM K-Means
     nb02 = _mk_nb([
-        ("md", "# 02 — PySpark SQL Gold Analytics Marts & User-Level RFM Segmentation\n\nKhắc phục triệt để lỗi đếm trùng ngày Thứ 3 và lỗi phân cụm trên dòng sự kiện của báo cáo cũ."),
+        ("md", "# 02 — Spark SQL Gold Analytics Marts & Phân Khúc Khách Hàng Cấp Người Dùng (RFM)\n\nKhắc phục triệt để lỗi đếm trùng ngày Thứ 3 và lỗi phân cụm trên dòng sự kiện của báo cáo cũ."),
         ("code", SPARK_SETUP_CELL),
         ("code", SPARK_SESSION_CELL),
         ("code", (
             "from pathlib import Path\n"
             "DRIVE_PROJECT_DIR = Path('/content/drive/MyDrive/ecommerce_lakehouse_colab')\n"
-            "SILVER_ROOT = Path('/content/silver')\n"
+            "SILVER_ROOT = DRIVE_PROJECT_DIR / 'silver'\n"
         )),
         ("code", GOLD_MARTS_SPARK_CELL),
         ("code", RFM_KMEANS_SPARK_CELL),
@@ -596,7 +596,7 @@ def generate_pyspark_notebooks(project_root: Path) -> list[Path]:
 
     # Modular Notebook 03: Implicit ALS Recommender & Temporal GBT Purchase Propensity
     nb03 = _mk_nb([
-        ("md", "# 03 — PySpark MLlib Implicit ALS Recommender & Leakage-Free Temporal GBT\n\nHuấn luyện hệ thống gợi ý ALS trên ma trận tương tác 6 tháng có time-decay và dự báo mua hàng với strict temporal cutoff `2020-04-01`."),
+        ("md", "# 03 — Hệ Thống Gợi Ý PySpark MLlib Implicit ALS & Dự Báo Mua Hàng Chống Rò Rỉ (Temporal GBT)\n\nHuấn luyện hệ thống gợi ý ALS trên ma trận tương tác 6 tháng có suy giảm theo thời gian và dự báo mua hàng với mốc cắt nghiêm ngặt `2020-04-01`."),
         ("code", SPARK_SETUP_CELL),
         ("code", SPARK_SESSION_CELL),
         ("code", (
@@ -604,7 +604,7 @@ def generate_pyspark_notebooks(project_root: Path) -> list[Path]:
             "from pathlib import Path\n"
             "from pyspark.sql import functions as F\n"
             "DRIVE_PROJECT_DIR = Path('/content/drive/MyDrive/ecommerce_lakehouse_colab')\n"
-            "SILVER_ROOT = Path('/content/silver')\n"
+            "SILVER_ROOT = DRIVE_PROJECT_DIR / 'silver'\n"
             "silver_all = spark.read.option('basePath', str(SILVER_ROOT)).parquet(f'{SILVER_ROOT}/year_month=*')\n"
             "silver_all.createOrReplaceTempView('silver_events')\n"
         )),
@@ -613,8 +613,8 @@ def generate_pyspark_notebooks(project_root: Path) -> list[Path]:
 
     nb_eda = _mk_nb([
         ("md", (
-            "# Local Executive EDA & COVID-19 Demand Shift Analysis\n\n"
-            "Reads compact Gold Parquet marts (< 50 MB) generated either by DuckDB local or synced from Google Colab PySpark."
+            "# Phân Tích Khám Phá (EDA) & Dịch Chuyển Nhu Cầu COVID-19 Cục Bộ\n\n"
+            "Đọc trực tiếp các bảng tổng hợp Gold Parquet gọn nhẹ (< 50 MB) được sinh từ DuckDB cục bộ hoặc đồng bộ từ Google Colab PySpark."
         )),
         ("code", (
             "from pathlib import Path\n"
@@ -623,19 +623,19 @@ def generate_pyspark_notebooks(project_root: Path) -> list[Path]:
             "from ecom_lakehouse.config import load_settings\n\n"
             "settings, cfg = load_settings()\n"
             "gold = settings.gold_dir\n"
-            "print('Gold directory:', gold)\n"
+            "print('Thư mục Gold:', gold)\n"
             "print(pl.read_parquet(gold / 'dq_summary.parquet'))"
         )),
         ("code", (
             "covid = pl.read_parquet(gold / 'covid_category_shift.parquet').sort('gmv_pct_change')\n"
             "px.bar(covid.to_pandas(), x='gmv_pct_change', y='cat_l1', orientation='h',\n"
-            "       title='COVID-19 Category GMV Shift (Mar-Apr 2020 vs Oct-Feb Baseline)').show()"
+            "       title='Dịch Chuyển GMV Theo Danh Mục Giai Đoạn COVID-19 (03–04/2020 vs 10/2019–02/2020)').show()"
         )),
         ("code", (
             "hourly = pl.read_parquet(gold / 'hourly_dow_normalized.parquet').to_pandas()\n"
             "dow_order = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']\n"
             "piv = hourly.pivot(index='dow_name', columns='event_hour', values='avg_daily_events').reindex(dow_order)\n"
-            "px.imshow(piv, title='Calendar-Normalized Avg Events by Day-of-Week & Hour (UTC)').show()"
+            "px.imshow(piv, title='Bản Đồ Nhiệt Trung Bình Sự Kiện/Ngày Theo Thứ & Giờ (UTC)').show()"
         )),
     ])
     eda_dir = project_root / "notebooks" / "local_eda"
