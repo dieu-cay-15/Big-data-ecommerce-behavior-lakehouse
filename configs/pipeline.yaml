@@ -1,0 +1,107 @@
+project:
+  name: "ecommerce-behavior-lakehouse"
+  version: "1.0.0"
+  timezone: "UTC"
+
+dataset:
+  mirror_base_url: "https://data.rees46.com/datasets/marketplace"
+  months:
+    - id: "2019-10"
+      file_stem: "2019-Oct"
+      approx_gz_gb: 1.62
+    - id: "2019-11"
+      file_stem: "2019-Nov"
+      approx_gz_gb: 2.69
+    - id: "2019-12"
+      file_stem: "2019-Dec"
+      approx_gz_gb: 2.75
+    - id: "2020-01"
+      file_stem: "2020-Jan"
+      approx_gz_gb: 2.23
+    - id: "2020-02"
+      file_stem: "2020-Feb"
+      approx_gz_gb: 2.19
+    - id: "2020-03"
+      file_stem: "2020-Mar"
+      approx_gz_gb: 2.25
+    - id: "2020-04"
+      file_stem: "2020-Apr"
+      approx_gz_gb: 2.73
+
+duckdb:
+  memory_limit: "4GB"
+  threads: 4
+  preserve_insertion_order: false
+  parquet_compression: "ZSTD"
+  parquet_row_group_size: 250000
+
+quality:
+  valid_event_types:
+    - "view"
+    - "cart"
+    - "purchase"
+    - "remove_from_cart"
+  bot_rules:
+    max_events_per_minute: 60
+    max_daily_events_zero_purchase: 500
+    max_hourly_views_zero_cart: 300
+
+temporal_splits:
+  # Strict non-overlapping prediction horizons (all timestamps UTC)
+  train_windows:
+    - name: "train_w1_jan2020"
+      feature_start: "2019-10-01 00:00:00"
+      cutoff_ts: "2020-01-01 00:00:00"
+      label_end: "2020-02-01 00:00:00"
+    - name: "train_w2_feb2020"
+      feature_start: "2019-11-01 00:00:00"
+      cutoff_ts: "2020-02-01 00:00:00"
+      label_end: "2020-03-01 00:00:00"
+  val_window:
+    name: "val_mar2020"
+    feature_start: "2019-12-01 00:00:00"
+    cutoff_ts: "2020-03-01 00:00:00"
+    label_end: "2020-04-01 00:00:00"
+  test_window:
+    name: "test_apr2020"
+    feature_start: "2020-01-01 00:00:00"
+    cutoff_ts: "2020-04-01 00:00:00"
+    label_end: "2020-05-01 00:00:00"
+
+models:
+  segmentation:
+    snapshot_months: ["2019-12", "2020-02", "2020-04"]
+    k_candidates: [3, 4, 5, 6]
+    default_k: 4
+    sample_size_for_selection: 50000
+    random_state: 42
+  purchase_pred:
+    max_train_users_per_window: 300000
+    random_state: 42
+    lgbm_params:
+      objective: "binary"
+      metric: "average_precision"
+      learning_rate: 0.05
+      num_leaves: 31
+      min_child_samples: 50
+      subsample: 0.8
+      colsample_bytree: 0.8
+      n_estimators: 400
+      random_state: 42
+      verbose: -1
+  recommender:
+    train_start: "2019-10-01 00:00:00"
+    cutoff_ts: "2020-04-01 00:00:00"
+    eval_end: "2020-05-01 00:00:00"
+    weights:
+      view: 1.0
+      cart: 3.0
+      purchase: 5.0
+      remove_from_cart: 0.2
+    half_life_days: 30.0
+    top_k: 10
+    max_items_local_matrix: 25000
+    max_eval_users: 20000
+    svd_components: 32
+    bm25_k1: 1.2
+    bm25_b: 0.75

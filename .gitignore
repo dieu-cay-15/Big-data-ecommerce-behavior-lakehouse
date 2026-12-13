@@ -1,0 +1,30 @@
+# Python & Virtual Environments
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+
+# Environment & Secrets
+.env
+kaggle.json
+
+# Heavy Data & Local Artifacts (store on D:\ecommerce_lakehouse_data)
+data/
+*.csv
+*.csv.gz
+*.parquet
+*.duckdb
+*.duckdb.wal
+duckdb_tmp/
+colab_bundle/
+
+# Notebooks checkpoints
+.ipynb_checkpoints/
+
+# OS files
+.DS_Store
+Thumbs.db
