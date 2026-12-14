@@ -240,7 +240,7 @@ from pyspark.sql import functions as F
 silver_all = spark.read.option("basePath", str(SILVER_ROOT)).parquet(f"{SILVER_ROOT}/year_month=*")
 silver_all.createOrReplaceTempView("silver_events")
 
-GOLD_OUT = DRIVE_PROJECT_DIR / "gold"
+GOLD_OUT = globals().get("GOLD_OUT", DRIVE_PROJECT_DIR / "gold")
 GOLD_OUT.mkdir(parents=True, exist_ok=True)
 
 def save_gold(df, name):
@@ -481,6 +481,7 @@ log_cols = ["recency_days", "n_sessions", "n_views", "n_carts", "n_purchases", "
 rfm_log = user_rfm
 for c in log_cols:
     rfm_log = rfm_log.withColumn(f"log_{c}", F.log1p(F.greatest(F.col(c).cast("double"), F.lit(0.0))))
+rfm_log = rfm_log.persist()
 
 vec_cols = [f"log_{c}" for c in log_cols]
 assembler = VectorAssembler(inputCols=vec_cols, outputCol="raw_vec")
@@ -508,6 +509,7 @@ final_preds.groupBy("prediction").agg(
     F.round(F.avg("n_sessions"), 2).alias("avg_sessions"),
     F.round(F.avg("recency_days"), 2).alias("avg_recency_days"),
 ).orderBy(F.desc("avg_total_spend")).show()
+rfm_log.unpersist()
 """
 
 ALS_AND_GBT_SPARK_CELL = """\
@@ -579,11 +581,11 @@ i_idx = (
     .toDF(["product_id", "i_long"])
     .select("product_id", F.col("i_long").cast("int").alias("i_int"))
 )
-als_train = interactions.join(u_idx, "user_id").join(i_idx, "product_id").select("u_int", "i_int", F.col("rating").cast("float"))
+als_train = interactions.join(u_idx, "user_id").join(i_idx, "product_id").select("u_int", "i_int", F.col("rating").cast("float")).persist()
 
 als = ALS(
     userCol="u_int", itemCol="i_int", ratingCol="rating",
-    implicitPrefs=True, alpha=40.0, rank=32, maxIter=10, regParam=0.1,
+    implicitPrefs=True, alpha=40.0, rank=24, maxIter=8, regParam=0.1,
     coldStartStrategy="drop", nonnegative=True, seed=42
 )
 als_model = als.fit(als_train)
@@ -595,7 +597,7 @@ eval_buys = spark.sql(f'''
       AND event_ts < TIMESTAMP '{als_eval_end}'
       AND event_type = 'purchase' AND NOT is_bot_user
 ''')
-warm_eval_users = eval_buys.select("user_id").distinct().join(u_idx, "user_id").limit(20000)
+warm_eval_users = eval_buys.select("user_id").distinct().join(u_idx, "user_id").limit(10000)
 recs_top10 = (
     als_model.recommendForUserSubset(warm_eval_users.select("u_int"), 10)
     .select("u_int", F.explode("recommendations").alias("rec"))
@@ -610,6 +612,7 @@ recall_val = (
     .select(F.avg(F.coalesce(F.col("n_hit"), F.lit(0)) / F.col("n_true")).alias("recall_at_10"))
     .collect()[0]["recall_at_10"]
 )
+als_train.unpersist()
 print(f"✓ PySpark MLlib Implicit ALS (Warm Eval Users) Recall@10 = {float(recall_val or 0):.4f}")
 
 # 2. Dự báo mua hàng chuẩn thời gian (Strict Point-in-Time GBTClassifier)
@@ -651,16 +654,18 @@ train_p = None
 for fs, ct, le in gbt_train_windows:
     w_df = spark_purchase_window(fs, ct, le)
     train_p = w_df if train_p is None else train_p.unionByName(w_df)
+train_p = train_p.persist()
 test_p = spark_purchase_window(*gbt_test_window)
 
 feat_cols = ["days_since_last_event", "events_90d", "views_90d", "carts_90d", "purchases_90d", "gmv_90d", "avg_price_90d", "unique_products_90d", "sessions_90d"]
 va = VectorAssembler(inputCols=feat_cols, outputCol="features", handleInvalid="keep")
-gbt = GBTClassifier(featuresCol="features", labelCol="label", maxIter=40, maxDepth=5, seed=42)
+gbt = GBTClassifier(featuresCol="features", labelCol="label", maxIter=30, maxDepth=5, seed=42)
 gbt_model = Pipeline(stages=[va, gbt]).fit(train_p)
 preds_oot = gbt_model.transform(test_p)
 
 roc_auc = BinaryClassificationEvaluator(metricName="areaUnderROC").evaluate(preds_oot)
 pr_auc = BinaryClassificationEvaluator(metricName="areaUnderPR").evaluate(preds_oot)
+train_p.unpersist()
 print(f"✓ PySpark MLlib GBTClassifier (OOT Holdout) | PR-AUC={pr_auc:.4f} | ROC-AUC={roc_auc:.4f}")
 
 metrics_out = DRIVE_PROJECT_DIR / "artifacts" / "metrics"
@@ -699,12 +704,16 @@ def generate_pyspark_notebooks(project_root: Path) -> list[Path]:
         ("code", (
             "from pathlib import Path\n\n"
             "# === CẤU HÌNH CHẠY ===\n"
-            "RUN_MODE = 'SAMPLE_DRIVE'    # Tùy chọn: 'SAMPLE_DRIVE' | 'SINGLE_MONTH' | 'FULL_7M_STREAMING'\n"
+            "RUN_MODE = 'SINGLE_MONTH'    # Tùy chọn: 'SAMPLE_DRIVE' | 'SINGLE_MONTH' | 'FULL_7M_STREAMING'\n"
             "SAVE_SILVER_TO_DRIVE = True  # Lưu tầng Silver ZSTD Parquet (~10-12 GB cho 7 tháng) lên Drive để không phải chạy lại khi Colab reset (đặt False nếu dùng Drive miễn phí 15GB)\n"
             "DRIVE_PROJECT_DIR = Path('/content/drive/MyDrive/ecommerce_lakehouse_colab')\n"
             "LOCAL_TMP_BRONZE = Path('/content/tmp_bronze')\n"
-            "SILVER_ROOT = (DRIVE_PROJECT_DIR / 'silver') if SAVE_SILVER_TO_DRIVE else Path('/content/silver')\n"
-            "print(f'Chế độ={RUN_MODE} | Tầng Silver={SILVER_ROOT} | Đầu ra Drive={DRIVE_PROJECT_DIR}')"
+            "IS_SAMPLE = (RUN_MODE == 'SAMPLE_DRIVE')\n"
+            "SILVER_SUBDIR = 'silver_sample' if IS_SAMPLE else 'silver_real'\n"
+            "GOLD_SUBDIR = 'gold_sample' if IS_SAMPLE else 'gold'\n"
+            "SILVER_ROOT = (DRIVE_PROJECT_DIR / SILVER_SUBDIR) if SAVE_SILVER_TO_DRIVE else Path(f'/content/{SILVER_SUBDIR}')\n"
+            "GOLD_OUT = DRIVE_PROJECT_DIR / GOLD_SUBDIR\n"
+            "print(f'Chế độ={RUN_MODE} | Tầng Silver={SILVER_ROOT} | Đầu ra Gold={GOLD_OUT}')"
         )),
         ("code", SPARK_SETUP_CELL),
         ("code", SPARK_SESSION_CELL),
@@ -713,7 +722,7 @@ def generate_pyspark_notebooks(project_root: Path) -> list[Path]:
             "# Tải streaming & xử lý từng tháng để không tràn ổ đĩa cục bộ của Colab\n"
             "LOCAL_TMP_BRONZE.mkdir(parents=True, exist_ok=True)\n"
             "SILVER_ROOT.mkdir(parents=True, exist_ok=True)\n"
-            "DQ_DIR = DRIVE_PROJECT_DIR / 'gold' / 'dq_reports'\n"
+            "DQ_DIR = GOLD_OUT / 'dq_reports'\n"
             "DQ_DIR.mkdir(parents=True, exist_ok=True)\n\n"
             "if RUN_MODE == 'SAMPLE_DRIVE':\n"
             "    sample_dir = DRIVE_PROJECT_DIR / 'sample_data'\n"
