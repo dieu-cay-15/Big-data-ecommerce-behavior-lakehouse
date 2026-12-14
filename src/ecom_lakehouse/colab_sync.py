@@ -66,7 +66,8 @@ spark = (
     .config("spark.sql.adaptive.skewJoin.enabled", "true")
     .config("spark.sql.parquet.compression.codec", "zstd")
     .config("spark.sql.session.timeZone", "UTC")
-    .config("spark.sql.shuffle.partitions", "64")
+    .config("spark.sql.shuffle.partitions", "200")
+    .config("spark.memory.fraction", "0.75")
     .getOrCreate()
 )
 spark.sparkContext.setLogLevel("WARN")
@@ -198,7 +199,7 @@ def process_month_pyspark(month_id: str, file_stem: str, input_gz: Path, silver_
         )
     )
 
-    silver_df.write.mode("overwrite").parquet(str(out_dir))
+    silver_df.coalesce(16).write.mode("overwrite").parquet(str(out_dir))
 
     # Automated DQ Report
     check_df = spark.read.parquet(str(out_dir))
@@ -446,6 +447,7 @@ save_gold(catalog_df, "product_catalog")
 RFM_KMEANS_SPARK_CELL = """\
 # Phân khúc khách hàng cấp người dùng (1 dòng = 1 user_id duy nhất!) — tự thích ứng cả khi chạy 1 tháng hoặc 7 tháng
 from datetime import timedelta
+from pyspark import StorageLevel
 from pyspark.ml import Pipeline
 from pyspark.ml.feature import VectorAssembler, StandardScaler
 from pyspark.ml.clustering import KMeans
@@ -481,7 +483,9 @@ log_cols = ["recency_days", "n_sessions", "n_views", "n_carts", "n_purchases", "
 rfm_log = user_rfm
 for c in log_cols:
     rfm_log = rfm_log.withColumn(f"log_{c}", F.log1p(F.greatest(F.col(c).cast("double"), F.lit(0.0))))
-rfm_log = rfm_log.persist()
+rfm_log = rfm_log.persist(StorageLevel.MEMORY_AND_DISK)
+n_rfm_users = rfm_log.count()
+rfm_eval = rfm_log.sample(False, min(1.0, 200_000 / max(1, n_rfm_users)), seed=42) if n_rfm_users > 200_000 else rfm_log
 
 vec_cols = [f"log_{c}" for c in log_cols]
 assembler = VectorAssembler(inputCols=vec_cols, outputCol="raw_vec")
@@ -493,13 +497,14 @@ best_model, best_k, best_sil = None, 4, -1.0
 for k in [3, 4, 5, 6]:
     km = KMeans(featuresCol="scaled_vec", k=k, seed=42)
     pipe = Pipeline(stages=[assembler, scaler, km])
-    model = pipe.fit(rfm_log)
-    preds = model.transform(rfm_log)
+    model = pipe.fit(rfm_eval)
+    preds = model.transform(rfm_eval)
     sil = evaluator.evaluate(preds)
     k_results.append({"k": k, "silhouette_pyspark": round(float(sil), 5)})
     print(f"  PySpark KMeans k={k} -> Silhouette={sil:.4f}")
     if k == 4:
-        best_model, best_k, best_sil = model, k, sil
+        best_k, best_sil = k, sil
+        best_model = pipe.fit(rfm_log) if n_rfm_users > 200_000 else model
 
 final_preds = best_model.transform(rfm_log)
 final_preds.groupBy("prediction").agg(
@@ -516,6 +521,7 @@ ALS_AND_GBT_SPARK_CELL = """\
 # Hệ thống gợi ý PySpark MLlib Implicit ALS + Dự báo mua hàng Temporal GBT (tự thích ứng 1 tháng hoặc 7 tháng, 0 tràn số ID!)
 import math
 from datetime import timedelta
+from pyspark import StorageLevel
 from pyspark.ml import Pipeline
 from pyspark.ml.recommendation import ALS
 from pyspark.ml.classification import GBTClassifier
@@ -568,6 +574,13 @@ interactions = spark.sql(f'''
     GROUP BY user_id, product_id
 ''')
 
+# Bảo vệ RAM 12.7 GB khi chạy 411M dòng: lấy mẫu xác định theo hash user_id nếu > 10M cặp tương tác
+n_inter = interactions.count()
+if n_inter > 10_000_000:
+    keep_mod = max(1, int(round(10_000_000 / n_inter * 1000)))
+    interactions = interactions.filter((F.abs(F.hash("user_id")) % 1000) < keep_mod)
+    print(f"  ALS user-hash sampling: {n_inter:,} -> ~{interactions.count():,} interactions (keep_mod={keep_mod}/1000)")
+
 # Đánh chỉ số 0 .. N-1 phân tán bằng zipWithIndex() — tuyệt đối KHÔNG tràn INT32 như monotonically_increasing_id()!
 u_idx = (
     interactions.select("user_id").distinct().rdd
@@ -581,7 +594,7 @@ i_idx = (
     .toDF(["product_id", "i_long"])
     .select("product_id", F.col("i_long").cast("int").alias("i_int"))
 )
-als_train = interactions.join(u_idx, "user_id").join(i_idx, "product_id").select("u_int", "i_int", F.col("rating").cast("float")).persist()
+als_train = interactions.join(u_idx, "user_id").join(i_idx, "product_id").select("u_int", "i_int", F.col("rating").cast("float")).persist(StorageLevel.MEMORY_AND_DISK)
 
 als = ALS(
     userCol="u_int", itemCol="i_int", ratingCol="rating",
@@ -654,7 +667,12 @@ train_p = None
 for fs, ct, le in gbt_train_windows:
     w_df = spark_purchase_window(fs, ct, le)
     train_p = w_df if train_p is None else train_p.unionByName(w_df)
-train_p = train_p.persist()
+n_train_p = train_p.count()
+if n_train_p > 800_000:
+    keep_gbt = max(1, int(round(800_000 / n_train_p * 1000)))
+    train_p = train_p.filter((F.abs(F.hash("user_id")) % 1000) < keep_gbt)
+    print(f"  GBT user-hash sampling: {n_train_p:,} -> ~{train_p.count():,} train users (keep_mod={keep_gbt}/1000)")
+train_p = train_p.persist(StorageLevel.MEMORY_AND_DISK)
 test_p = spark_purchase_window(*gbt_test_window)
 
 feat_cols = ["days_since_last_event", "events_90d", "views_90d", "carts_90d", "purchases_90d", "gmv_90d", "avg_price_90d", "unique_products_90d", "sessions_90d"]
@@ -704,7 +722,7 @@ def generate_pyspark_notebooks(project_root: Path) -> list[Path]:
         ("code", (
             "from pathlib import Path\n\n"
             "# === CẤU HÌNH CHẠY ===\n"
-            "RUN_MODE = 'SINGLE_MONTH'    # Tùy chọn: 'SAMPLE_DRIVE' | 'SINGLE_MONTH' | 'FULL_7M_STREAMING'\n"
+            "RUN_MODE = 'FULL_7M_STREAMING'  # Tùy chọn: 'SAMPLE_DRIVE' | 'SINGLE_MONTH' | 'FULL_7M_STREAMING'\n"
             "SAVE_SILVER_TO_DRIVE = True  # Lưu tầng Silver ZSTD Parquet (~10-12 GB cho 7 tháng) lên Drive để không phải chạy lại khi Colab reset (đặt False nếu dùng Drive miễn phí 15GB)\n"
             "DRIVE_PROJECT_DIR = Path('/content/drive/MyDrive/ecommerce_lakehouse_colab')\n"
             "LOCAL_TMP_BRONZE = Path('/content/tmp_bronze')\n"
