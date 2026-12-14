@@ -70,7 +70,7 @@ spark = (
     .getOrCreate()
 )
 spark.sparkContext.setLogLevel("WARN")
-print(f"✓ Spark {spark.version} initialized | Host RAM={total_ram_gb:.1f} GB | Driver={driver_mem_gb}g")
+print(f"✓ Spark {spark.version} initialized | ANSI={spark.conf.get('spark.sql.ansi.enabled')} | Host RAM={total_ram_gb:.1f} GB | Driver={driver_mem_gb}g")
 """
 
 BRONZE_TO_SILVER_FN_CELL = """\
@@ -116,7 +116,7 @@ def process_month_pyspark(month_id: str, file_stem: str, input_gz: Path, silver_
 
     cleaned = (
         raw_df
-        .withColumn("event_ts", F.to_timestamp(F.regexp_replace(F.trim(F.col("event_time")), " UTC$", ""), "yyyy-MM-dd HH:mm:ss"))
+        .withColumn("event_ts", F.expr("try_to_timestamp(regexp_replace(trim(event_time), ' UTC$', ''), 'yyyy-MM-dd HH:mm:ss')"))
         .withColumn("event_type", F.lower(F.trim(F.col("event_type"))))
         .withColumn("category_code", F.coalesce(F.nullif(F.lower(F.trim(F.col("category_code"))), F.lit("")), F.lit("unknown")))
         .withColumn("brand", F.coalesce(F.nullif(F.lower(F.trim(F.col("brand"))), F.lit("")), F.lit("unknown")))
@@ -134,9 +134,9 @@ def process_month_pyspark(month_id: str, file_stem: str, input_gz: Path, silver_
         .withColumn("event_dow", ((F.dayofweek("event_ts") + 5) % 7 + 1).cast("tinyint"))  # ISO 1=Mon..7=Sun
         .withColumn("event_minute", F.date_trunc("minute", "event_ts"))
         .withColumn("cat_parts", F.split(F.col("category_code"), r"\\."))
-        .withColumn("cat_l1", F.col("cat_parts").getItem(0))
-        .withColumn("cat_l2", F.coalesce(F.nullif(F.col("cat_parts").getItem(1), F.lit("")), F.lit("unknown")))
-        .withColumn("cat_l3", F.coalesce(F.nullif(F.col("cat_parts").getItem(2), F.lit("")), F.lit("unknown")))
+        .withColumn("cat_l1", F.coalesce(F.nullif(F.get(F.col("cat_parts"), 0), F.lit("")), F.lit("unknown")))
+        .withColumn("cat_l2", F.coalesce(F.nullif(F.get(F.col("cat_parts"), 1), F.lit("")), F.lit("unknown")))
+        .withColumn("cat_l3", F.coalesce(F.nullif(F.get(F.col("cat_parts"), 2), F.lit("")), F.lit("unknown")))
         .drop("cat_parts")
     )
 
