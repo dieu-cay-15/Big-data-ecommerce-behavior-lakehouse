@@ -357,7 +357,18 @@ def train_and_evaluate_recommender(
                 "actual_apr_purchases": sorted(gt_all.get(u, set())),
             }
         )
-    pl.DataFrame(demo_rows).write_parquet(
+    pl.DataFrame(
+        demo_rows,
+        schema_overrides={
+            "user_id": pl.Int64,
+            "preferred_cat_l1": pl.String,
+            "n_items_interacted": pl.Int64,
+            "top_history_products": pl.List(pl.Int64),
+            "recommended_products": pl.List(pl.Int64),
+            "route": pl.String,
+            "actual_apr_purchases": pl.List(pl.Int64),
+        },
+    ).write_parquet(
         settings.gold_dir / "recommender_demo_users.parquet", compression="zstd"
     )
 

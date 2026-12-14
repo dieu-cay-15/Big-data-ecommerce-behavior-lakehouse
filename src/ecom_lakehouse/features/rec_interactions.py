@@ -60,7 +60,7 @@ def build_recommender_datasets(settings: RuntimeSettings, cfg: PipelineConfig) -
                   AND event_ts < TIMESTAMP '{cutoff_ts}'
                   AND NOT is_bot_user
                 GROUP BY user_id, product_id
-            ) TO '{str(train_path).replace("\\", "/")}' (FORMAT PARQUET, COMPRESSION 'ZSTD');
+            ) TO '{train_path.as_posix()}' (FORMAT PARQUET, COMPRESSION 'ZSTD');
             """
         )
 
@@ -90,7 +90,7 @@ def build_recommender_datasets(settings: RuntimeSettings, cfg: PipelineConfig) -
                   AND NOT is_bot_user
                 GROUP BY product_id
                 ORDER BY popularity_score DESC
-            ) TO '{str(item_pop_path).replace("\\", "/")}' (FORMAT PARQUET, COMPRESSION 'ZSTD');
+            ) TO '{item_pop_path.as_posix()}' (FORMAT PARQUET, COMPRESSION 'ZSTD');
             """
         )
 
@@ -118,7 +118,7 @@ def build_recommender_datasets(settings: RuntimeSettings, cfg: PipelineConfig) -
                     FROM user_cat_scores
                 )
                 SELECT user_id, preferred_cat_l1 FROM ranked WHERE rn = 1
-            ) TO '{str(user_pref_path).replace("\\", "/")}' (FORMAT PARQUET, COMPRESSION 'ZSTD');
+            ) TO '{user_pref_path.as_posix()}' (FORMAT PARQUET, COMPRESSION 'ZSTD');
             """
         )
 
@@ -128,7 +128,7 @@ def build_recommender_datasets(settings: RuntimeSettings, cfg: PipelineConfig) -
             COPY (
                 WITH warm_users AS (
                     SELECT DISTINCT user_id
-                    FROM read_parquet('{str(train_path).replace("\\", "/")}')
+                    FROM read_parquet('{train_path.as_posix()}')
                 )
                 SELECT
                     e.user_id,
@@ -142,12 +142,12 @@ def build_recommender_datasets(settings: RuntimeSettings, cfg: PipelineConfig) -
                   AND e.event_type = 'purchase'
                   AND NOT e.is_bot_user
                 GROUP BY e.user_id, e.product_id, (w.user_id IS NOT NULL)
-            ) TO '{str(eval_path).replace("\\", "/")}' (FORMAT PARQUET, COMPRESSION 'ZSTD');
+            ) TO '{eval_path.as_posix()}' (FORMAT PARQUET, COMPRESSION 'ZSTD');
             """
         )
 
-        n_train = int(con.execute(f"SELECT COUNT(*) FROM read_parquet('{str(train_path).replace('\\', '/')}')").fetchone()[0])
-        n_eval_users = int(con.execute(f"SELECT COUNT(DISTINCT user_id) FROM read_parquet('{str(eval_path).replace('\\', '/')}')").fetchone()[0])
+        n_train = int(con.execute(f"SELECT COUNT(*) FROM read_parquet('{train_path.as_posix()}')").fetchone()[0])
+        n_eval_users = int(con.execute(f"SELECT COUNT(DISTINCT user_id) FROM read_parquet('{eval_path.as_posix()}')").fetchone()[0])
     finally:
         con.close()
 

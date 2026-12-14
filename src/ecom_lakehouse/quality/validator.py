@@ -8,7 +8,7 @@ import polars as pl
 from rich.console import Console
 
 from ecom_lakehouse.config import PipelineConfig, RuntimeSettings, create_duckdb_connection
-from ecom_lakehouse.ingestion.bronze_to_silver import silver_partition_path
+from ecom_lakehouse.ingestion.bronze_to_silver import silver_month_dir, silver_month_has_parquet
 
 console = Console()
 
@@ -18,12 +18,12 @@ def validate_silver_month(
     settings: RuntimeSettings,
     cfg: PipelineConfig,
 ) -> dict[str, Any]:
-    """Run automated Data Quality Gate checks on a Silver month partition."""
-    pq_path = silver_partition_path(settings, month_id)
-    if not pq_path.exists():
-        raise FileNotFoundError(f"Silver partition missing: {pq_path}")
+    """Run automated Data Quality Gate checks on a Silver month partition (DuckDB or PySpark)."""
+    part_dir = silver_month_dir(settings, month_id)
+    if not silver_month_has_parquet(settings, month_id):
+        raise FileNotFoundError(f"Silver partition missing Parquet files: {part_dir}")
 
-    pq_sql = str(pq_path).replace("\\", "/")
+    pq_sql = (part_dir / "*.parquet").as_posix()
     con = create_duckdb_connection(settings, cfg)
     try:
         row = con.execute(
@@ -86,8 +86,9 @@ def validate_silver_month(
         active_days,
     ) = row
 
-    meta_path = pq_path.parent / "_etl_stats.json"
+    meta_path = part_dir / "_etl_stats.json"
     etl_stats = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
+    computed_size_mb = round(sum(f.stat().st_size for f in part_dir.glob("*.parquet")) / (1024**2), 2)
 
     checks = {
         "has_rows": int(total_rows) > 0,
@@ -124,7 +125,7 @@ def validate_silver_month(
         "bot_event_rows": int(bot_event_rows),
         "bot_event_pct": round((bot_event_rows / total_rows * 100.0) if total_rows else 0.0, 3),
         "bot_unique_users": int(bot_unique_users),
-        "silver_size_mb": float(etl_stats.get("silver_size_mb", 0.0)),
+        "silver_size_mb": float(etl_stats.get("silver_size_mb", computed_size_mb)),
         "elapsed_seconds": float(etl_stats.get("elapsed_seconds", 0.0)),
         "min_ts": str(min_ts),
         "max_ts": str(max_ts),
@@ -144,7 +145,7 @@ def compile_dq_summary(settings: RuntimeSettings, cfg: PipelineConfig) -> Path:
     """Validate all available Silver months and compile a unified Gold DQ summary Parquet."""
     reports: list[dict[str, Any]] = []
     for spec in cfg.months:
-        if silver_partition_path(settings, spec.id).exists():
+        if silver_month_has_parquet(settings, spec.id):
             reports.append(validate_silver_month(spec.id, settings, cfg))
 
     if not reports:

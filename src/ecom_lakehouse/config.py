@@ -155,7 +155,7 @@ def create_duckdb_connection(
     mem_limit = settings.duckdb_memory_limit or str(cfg.duckdb.get("memory_limit", "4GB"))
     threads = settings.duckdb_threads or int(cfg.duckdb.get("threads", 4))
     preserve_order = bool(cfg.duckdb.get("preserve_insertion_order", False))
-    tmp_dir = str(settings.duckdb_tmp_dir).replace("\\", "/")
+    tmp_dir = settings.duckdb_tmp_dir.as_posix()
 
     con.execute(f"SET memory_limit = '{mem_limit}';")
     con.execute(f"SET threads = {threads};")

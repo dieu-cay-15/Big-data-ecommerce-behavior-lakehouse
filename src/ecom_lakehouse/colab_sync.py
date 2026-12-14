@@ -232,7 +232,9 @@ def process_month_pyspark(month_id: str, file_stem: str, input_gz: Path, silver_
 """
 
 GOLD_MARTS_SPARK_CELL = """\
-# Build Gold Analytics Marts via Spark SQL (identical contract to DuckDB local marts!)
+# Tổng hợp trọn bộ 8 bảng Gold Analytics Marts bằng Spark SQL (tương thích 100% với Streamlit Dashboard!)
+import json
+import pandas as pd
 from pyspark.sql import functions as F
 
 silver_all = spark.read.option("basePath", str(SILVER_ROOT)).parquet(f"{SILVER_ROOT}/year_month=*")
@@ -242,10 +244,26 @@ GOLD_OUT = DRIVE_PROJECT_DIR / "gold"
 GOLD_OUT.mkdir(parents=True, exist_ok=True)
 
 def save_gold(df, name):
-    # Write single compact Parquet file readable immediately by local Streamlit Dashboard
     df.toPandas().to_parquet(GOLD_OUT / f"{name}.parquet", compression="zstd", index=False)
-    print(f"  ✓ Saved gold/{name}.parquet ({df.count():,} rows)")
+    print(f"  ✓ Đã lưu gold/{name}.parquet ({df.count():,} dòng)")
 
+# 0. Bảng tổng hợp kiểm định DQ (dq_summary.parquet)
+dq_files = sorted((GOLD_OUT / "dq_reports").glob("dq_*.json"))
+if dq_files:
+    dq_rows = []
+    for f in dq_files:
+        r = json.loads(f.read_text())
+        r.setdefault("passed", True)
+        views = max(1, r.get("views", 0))
+        tot = max(1, r.get("silver_rows", 1))
+        r.setdefault("overall_cvr_pct", round(r.get("purchases", 0) / views * 100.0, 3))
+        r.setdefault("imputed_price_pct", 0.0)
+        r.setdefault("bot_event_pct", round(r.get("bot_event_rows", 0) / tot * 100.0, 3))
+        dq_rows.append(r)
+    pd.DataFrame(dq_rows).to_parquet(GOLD_OUT / "dq_summary.parquet", compression="zstd", index=False)
+    print(f"  ✓ Đã lưu gold/dq_summary.parquet ({len(dq_rows)} tháng)")
+
+# 1. KPI theo ngày
 daily_kpis = spark.sql('''
     SELECT
         event_date, year_month,
@@ -268,8 +286,19 @@ daily_kpis = spark.sql('''
 ''')
 save_gold(daily_kpis, "daily_kpis")
 
+# 2. Giờ × Thứ đã chuẩn hóa theo đầy đủ lưới ngày lịch (kể cả khung giờ có 0 sự kiện)
 hourly_dow = spark.sql('''
-    WITH per_date_hour AS (
+    WITH distinct_dates AS (
+        SELECT DISTINCT event_date, event_dow FROM silver_events WHERE NOT is_bot_user
+    ),
+    hours AS (
+        SELECT EXPLODE(SEQUENCE(0, 23)) AS event_hour
+    ),
+    grid AS (
+        SELECT d.event_date, d.event_dow, CAST(h.event_hour AS TINYINT) AS event_hour
+        FROM distinct_dates d CROSS JOIN hours h
+    ),
+    per_date_hour AS (
         SELECT event_date, event_dow, event_hour,
                COUNT(*) AS events,
                SUM(CASE WHEN event_type = 'view' THEN 1 ELSE 0 END) AS views,
@@ -281,22 +310,24 @@ hourly_dow = spark.sql('''
         GROUP BY event_date, event_dow, event_hour
     )
     SELECT
-        event_dow,
-        CASE event_dow WHEN 1 THEN 'Monday' WHEN 2 THEN 'Tuesday' WHEN 3 THEN 'Wednesday'
+        g.event_dow,
+        CASE g.event_dow WHEN 1 THEN 'Monday' WHEN 2 THEN 'Tuesday' WHEN 3 THEN 'Wednesday'
              WHEN 4 THEN 'Thursday' WHEN 5 THEN 'Friday' WHEN 6 THEN 'Saturday' ELSE 'Sunday' END AS dow_name,
-        event_hour,
-        COUNT(DISTINCT event_date) AS n_calendar_days,
-        ROUND(AVG(events), 2) AS avg_daily_events,
-        ROUND(AVG(views), 2) AS avg_daily_views,
-        ROUND(AVG(purchases), 2) AS avg_daily_purchases,
-        ROUND(AVG(gmv), 2) AS avg_daily_gmv,
-        ROUND(AVG(avg_price), 2) AS avg_price
-    FROM per_date_hour
-    GROUP BY event_dow, event_hour
-    ORDER BY event_dow, event_hour
+        g.event_hour,
+        COUNT(DISTINCT g.event_date) AS n_calendar_days,
+        ROUND(AVG(COALESCE(p.events, 0)), 2) AS avg_daily_events,
+        ROUND(AVG(COALESCE(p.views, 0)), 2) AS avg_daily_views,
+        ROUND(AVG(COALESCE(p.purchases, 0)), 2) AS avg_daily_purchases,
+        ROUND(AVG(COALESCE(p.gmv, 0.0)), 2) AS avg_daily_gmv,
+        ROUND(COALESCE(AVG(p.avg_price), 0.0), 2) AS avg_price
+    FROM grid g
+    LEFT JOIN per_date_hour p ON g.event_date = p.event_date AND g.event_hour = p.event_hour
+    GROUP BY g.event_dow, g.event_hour
+    ORDER BY g.event_dow, g.event_hour
 ''')
 save_gold(hourly_dow, "hourly_dow_normalized")
 
+# 3. Xu hướng danh mục theo tháng & Dịch chuyển COVID-19
 cat_trends = spark.sql('''
     SELECT year_month, cat_l1, cat_l2,
            COUNT(*) AS events, COUNT(DISTINCT user_id) AS unique_users,
@@ -310,19 +341,127 @@ cat_trends = spark.sql('''
     GROUP BY year_month, cat_l1, cat_l2
 ''')
 save_gold(cat_trends, "category_monthly_trends")
+cat_trends.createOrReplaceTempView("cat_trends_view")
+
+covid_shift = spark.sql('''
+    WITH monthly_l1 AS (
+        SELECT year_month, cat_l1, SUM(events) AS events, SUM(purchases) AS purchases, SUM(gmv) AS gmv
+        FROM cat_trends_view WHERE cat_l1 != 'unknown' GROUP BY year_month, cat_l1
+    ),
+    split_p AS (
+        SELECT cat_l1,
+               CASE WHEN year_month IN ('2020-03', '2020-04') THEN 'covid_mar_apr_2020' ELSE 'pre_covid_oct_feb' END AS period,
+               AVG(events) AS avg_events, AVG(gmv) AS avg_gmv
+        FROM monthly_l1 GROUP BY cat_l1, 2
+    )
+    SELECT pre.cat_l1,
+           ROUND(pre.avg_events, 1) AS pre_covid_avg_events,
+           ROUND(COALESCE(cov.avg_events, 0), 1) AS covid_avg_events,
+           ROUND((COALESCE(cov.avg_events, 0) - pre.avg_events) / NULLIF(pre.avg_events, 0) * 100.0, 2) AS events_pct_change,
+           ROUND(pre.avg_gmv, 2) AS pre_covid_avg_gmv,
+           ROUND(COALESCE(cov.avg_gmv, 0), 2) AS covid_avg_gmv,
+           ROUND((COALESCE(cov.avg_gmv, 0) - pre.avg_gmv) / NULLIF(pre.avg_gmv, 0) * 100.0, 2) AS gmv_pct_change
+    FROM split_p pre
+    LEFT JOIN split_p cov ON pre.cat_l1 = cov.cat_l1 AND cov.period = 'covid_mar_apr_2020'
+    WHERE pre.period = 'pre_covid_oct_feb'
+    ORDER BY gmv_pct_change DESC
+''')
+save_gold(covid_shift, "covid_category_shift")
+
+# 4. Ma trận giữ chân Cohort theo tháng
+cohort_df = spark.sql('''
+    WITH user_months AS (
+        SELECT user_id, TRUNC(event_date, 'MM') AS activity_month,
+               MAX(CASE WHEN event_type = 'purchase' THEN 1 ELSE 0 END) AS has_purchase
+        FROM silver_events WHERE NOT is_bot_user GROUP BY user_id, TRUNC(event_date, 'MM')
+    ),
+    first_active AS (SELECT user_id, MIN(activity_month) AS cohort_month FROM user_months GROUP BY user_id),
+    active_c AS (
+        SELECT 'active_users' AS cohort_type, DATE_FORMAT(f.cohort_month, 'yyyy-MM') AS cohort_month,
+               CAST(ROUND(MONTHS_BETWEEN(u.activity_month, f.cohort_month)) AS INT) AS months_since_first,
+               COUNT(DISTINCT u.user_id) AS retained_users
+        FROM user_months u JOIN first_active f ON u.user_id = f.user_id GROUP BY 1, 2, 3
+    ),
+    first_buyer AS (SELECT user_id, MIN(activity_month) AS cohort_month FROM user_months WHERE has_purchase = 1 GROUP BY user_id),
+    buyer_c AS (
+        SELECT 'repeat_buyers' AS cohort_type, DATE_FORMAT(f.cohort_month, 'yyyy-MM') AS cohort_month,
+               CAST(ROUND(MONTHS_BETWEEN(u.activity_month, f.cohort_month)) AS INT) AS months_since_first,
+               COUNT(DISTINCT u.user_id) AS retained_users
+        FROM user_months u JOIN first_buyer f ON u.user_id = f.user_id WHERE u.has_purchase = 1 GROUP BY 1, 2, 3
+    ),
+    combined AS (SELECT * FROM active_c UNION ALL SELECT * FROM buyer_c),
+    sizes AS (SELECT cohort_type, cohort_month, retained_users AS cohort_size FROM combined WHERE months_since_first = 0)
+    SELECT c.cohort_type, c.cohort_month, c.months_since_first, s.cohort_size, c.retained_users,
+           ROUND(c.retained_users * 1.0 / NULLIF(s.cohort_size, 0), 5) AS retention_rate
+    FROM combined c JOIN sizes s ON c.cohort_type = s.cohort_type AND c.cohort_month = s.cohort_month
+    ORDER BY 1, 2, 3
+''')
+save_gold(cohort_df, "cohort_retention")
+
+# 5. Phễu chuyển đổi theo khung giá & Bot vs. Người thật
+funnel_df = spark.sql('''
+    SELECT
+        CASE WHEN is_bot_user THEN 'suspected_bot' ELSE 'human' END AS traffic_segment,
+        CASE WHEN price < 50 THEN '1_under_50' WHEN price < 150 THEN '2_50_to_150'
+             WHEN price < 500 THEN '3_150_to_500' WHEN price < 1000 THEN '4_500_to_1000'
+             ELSE '5_luxury_1000_plus' END AS price_tier,
+        COUNT(*) AS total_events, COUNT(DISTINCT user_id) AS unique_users,
+        SUM(CASE WHEN event_type = 'view' THEN 1 ELSE 0 END) AS views,
+        SUM(CASE WHEN event_type = 'cart' THEN 1 ELSE 0 END) AS carts,
+        SUM(CASE WHEN event_type = 'purchase' THEN 1 ELSE 0 END) AS purchases,
+        ROUND(SUM(CASE WHEN event_type = 'purchase' THEN price ELSE 0.0 END), 2) AS gmv,
+        ROUND(SUM(CASE WHEN event_type = 'purchase' THEN 1.0 ELSE 0.0 END) / NULLIF(SUM(CASE WHEN event_type = 'view' THEN 1 ELSE 0 END), 0), 5) AS view_to_purchase_cvr
+    FROM silver_events GROUP BY 1, 2 ORDER BY 1, 2
+''')
+save_gold(funnel_df, "funnel_summary")
+
+# 6. Top thương hiệu & Danh mục sản phẩm gọn
+brand_df = spark.sql('''
+    SELECT brand, COUNT(*) AS total_events, COUNT(DISTINCT user_id) AS unique_users,
+           SUM(CASE WHEN event_type = 'view' THEN 1 ELSE 0 END) AS views,
+           SUM(CASE WHEN event_type = 'purchase' THEN 1 ELSE 0 END) AS purchases,
+           ROUND(SUM(CASE WHEN event_type = 'purchase' THEN price ELSE 0.0 END), 2) AS gmv,
+           ROUND(AVG(price), 2) AS avg_price,
+           ROUND(SUM(CASE WHEN event_type = 'purchase' THEN 1.0 ELSE 0.0 END) / NULLIF(SUM(CASE WHEN event_type = 'view' THEN 1 ELSE 0 END), 0), 5) AS cvr
+    FROM silver_events WHERE NOT is_bot_user AND brand != 'unknown'
+    GROUP BY brand ORDER BY gmv DESC LIMIT 100
+''')
+save_gold(brand_df, "brand_leaderboard")
+
+catalog_df = spark.sql('''
+    SELECT product_id,
+           FIRST(cat_l1, true) AS cat_l1,
+           FIRST(cat_l2, true) AS cat_l2,
+           FIRST(brand, true) AS brand,
+           ROUND(PERCENTILE_APPROX(price, 0.5), 2) AS median_price,
+           SUM(CASE WHEN event_type = 'view' THEN 1 ELSE 0 END) AS total_views,
+           SUM(CASE WHEN event_type = 'cart' THEN 1 ELSE 0 END) AS total_carts,
+           SUM(CASE WHEN event_type = 'purchase' THEN 1 ELSE 0 END) AS total_purchases,
+           ROUND(SUM(CASE WHEN event_type = 'purchase' THEN price ELSE 0.0 END), 2) AS total_gmv
+    FROM silver_events WHERE NOT is_bot_user GROUP BY product_id
+''')
+save_gold(catalog_df, "product_catalog")
 """
 
 RFM_KMEANS_SPARK_CELL = """\
-# Strictly USER-LEVEL RFM + PySpark MLlib KMeans (1 row = 1 unique user_id!)
+# Phân khúc khách hàng cấp người dùng (1 dòng = 1 user_id duy nhất!) — tự thích ứng cả khi chạy 1 tháng hoặc 7 tháng
+from datetime import timedelta
 from pyspark.ml import Pipeline
 from pyspark.ml.feature import VectorAssembler, StandardScaler
 from pyspark.ml.clustering import KMeans
 from pyspark.ml.evaluation import ClusteringEvaluator
 
-user_rfm = spark.sql('''
+bounds = spark.sql("SELECT MIN(event_ts) AS min_ts, MAX(event_ts) AS max_ts FROM silver_events WHERE NOT is_bot_user").collect()[0]
+rfm_end_dt = bounds["max_ts"] + timedelta(seconds=1)
+rfm_start_dt = max(bounds["min_ts"], rfm_end_dt - timedelta(days=90))
+rfm_end_sql = rfm_end_dt.strftime("%Y-%m-%d %H:%M:%S")
+rfm_start_sql = rfm_start_dt.strftime("%Y-%m-%d %H:%M:%S")
+print(f"Cửa sổ RFM 90 ngày: [{rfm_start_sql}, {rfm_end_sql})")
+
+user_rfm = spark.sql(f'''
     SELECT
         user_id,
-        DATEDIFF(TIMESTAMP '2020-05-01', MAX(event_ts)) AS recency_days,
+        DATEDIFF(TIMESTAMP '{rfm_end_sql}', MAX(event_ts)) AS recency_days,
         COUNT(DISTINCT user_session) AS n_sessions,
         SUM(CASE WHEN event_type = 'view' THEN 1 ELSE 0 END) AS n_views,
         SUM(CASE WHEN event_type = 'cart' THEN 1 ELSE 0 END) AS n_carts,
@@ -331,12 +470,12 @@ user_rfm = spark.sql('''
         AVG(price) AS avg_viewed_price,
         COUNT(DISTINCT product_id) AS unique_products
     FROM silver_events
-    WHERE event_ts >= TIMESTAMP '2020-02-01' AND event_ts < TIMESTAMP '2020-05-01'
+    WHERE event_ts >= TIMESTAMP '{rfm_start_sql}' AND event_ts < TIMESTAMP '{rfm_end_sql}'
       AND NOT is_bot_user
     GROUP BY user_id
 ''')
 
-assert user_rfm.count() == user_rfm.select("user_id").distinct().count(), "Must be 1 row per user!"
+assert user_rfm.count() == user_rfm.select("user_id").distinct().count(), "Vi phạm bất biến: phải đúng 1 dòng / user_id!"
 
 log_cols = ["recency_days", "n_sessions", "n_views", "n_carts", "n_purchases", "total_spend", "avg_viewed_price", "unique_products"]
 rfm_log = user_rfm
@@ -372,14 +511,45 @@ final_preds.groupBy("prediction").agg(
 """
 
 ALS_AND_GBT_SPARK_CELL = """\
-# Full-Scale PySpark MLlib Implicit ALS Recommender + Temporal GBT Purchase Propensity
+# Hệ thống gợi ý PySpark MLlib Implicit ALS + Dự báo mua hàng Temporal GBT (tự thích ứng 1 tháng hoặc 7 tháng, 0 tràn số ID!)
 import math
+from datetime import timedelta
+from pyspark.ml import Pipeline
 from pyspark.ml.recommendation import ALS
 from pyspark.ml.classification import GBTClassifier
 from pyspark.ml.evaluation import BinaryClassificationEvaluator
-from pyspark.ml.feature import StringIndexer, VectorAssembler
+from pyspark.ml.feature import VectorAssembler
 
-# 1. Implicit ALS Recommender (Train strictly < 2020-04-01 -> Eval on Apr 2020 purchases)
+span_row = spark.sql('''
+    SELECT MIN(event_ts) AS min_ts, MAX(event_ts) AS max_ts, COUNT(DISTINCT year_month) AS n_months
+    FROM silver_events WHERE NOT is_bot_user
+''').collect()[0]
+min_ts, max_ts, n_months = span_row["min_ts"], span_row["max_ts"], int(span_row["n_months"])
+
+if n_months >= 4:
+    als_train_start = "2019-10-01 00:00:00"
+    als_cutoff = "2020-04-01 00:00:00"
+    als_eval_end = "2020-05-01 00:00:00"
+    gbt_train_windows = [
+        ("2019-10-01 00:00:00", "2020-01-01 00:00:00", "2020-02-01 00:00:00"),
+        ("2019-11-01 00:00:00", "2020-02-01 00:00:00", "2020-03-01 00:00:00"),
+    ]
+    gbt_test_window = ("2020-01-01 00:00:00", "2020-04-01 00:00:00", "2020-05-01 00:00:00")
+else:
+    # Tự động chia theo trục thời gian nội bộ khi chạy chế độ SINGLE_MONTH (vd: 2019-Oct, 31 ngày)
+    total_sec = max(86400.0, (max_ts - min_ts).total_seconds())
+    fmt = "%Y-%m-%d %H:%M:%S"
+    als_train_start = min_ts.strftime(fmt)
+    als_cutoff = (min_ts + timedelta(seconds=total_sec * 0.75)).strftime(fmt)
+    als_eval_end = (max_ts + timedelta(seconds=1)).strftime(fmt)
+    t_mid1 = (min_ts + timedelta(seconds=total_sec * 0.50)).strftime(fmt)
+    t_mid2 = (min_ts + timedelta(seconds=total_sec * 0.75)).strftime(fmt)
+    gbt_train_windows = [(als_train_start, t_mid1, t_mid2)]
+    gbt_test_window = (als_train_start, t_mid2, als_eval_end)
+
+print(f"Chế độ thời gian ({n_months} tháng): ALS cutoff = {als_cutoff} | GBT OOT cutoff = {gbt_test_window[1]}")
+
+# 1. Implicit ALS Recommender (Train strictly < als_cutoff -> Eval trên đơn mua thật >= als_cutoff)
 DECAY_LAMBDA = math.log(2.0) / 30.0
 interactions = spark.sql(f'''
     SELECT
@@ -387,18 +557,28 @@ interactions = spark.sql(f'''
         product_id,
         SUM(
             CASE event_type WHEN 'purchase' THEN 5.0 WHEN 'cart' THEN 3.0 WHEN 'view' THEN 1.0 ELSE 0.2 END
-            * EXP(-{DECAY_LAMBDA:.8f} * GREATEST(0.0, (UNIX_TIMESTAMP(TIMESTAMP '2020-04-01 00:00:00') - UNIX_TIMESTAMP(event_ts)) / 86400.0))
+            * EXP(-{DECAY_LAMBDA:.8f} * GREATEST(0.0, (UNIX_TIMESTAMP(TIMESTAMP '{als_cutoff}') - UNIX_TIMESTAMP(event_ts)) / 86400.0))
         ) AS rating
     FROM silver_events
-    WHERE event_ts >= TIMESTAMP '2019-10-01 00:00:00'
-      AND event_ts < TIMESTAMP '2020-04-01 00:00:00'
+    WHERE event_ts >= TIMESTAMP '{als_train_start}'
+      AND event_ts < TIMESTAMP '{als_cutoff}'
       AND NOT is_bot_user
     GROUP BY user_id, product_id
 ''')
 
-# Map BIGINT IDs to dense INT indices for Spark ALS
-u_idx = interactions.select("user_id").distinct().withColumn("u_int", F.monotonically_increasing_id().cast("int"))
-i_idx = interactions.select("product_id").distinct().withColumn("i_int", F.monotonically_increasing_id().cast("int"))
+# Đánh chỉ số 0 .. N-1 phân tán bằng zipWithIndex() — tuyệt đối KHÔNG tràn INT32 như monotonically_increasing_id()!
+u_idx = (
+    interactions.select("user_id").distinct().rdd
+    .map(lambda r: r[0]).zipWithIndex()
+    .toDF(["user_id", "u_long"])
+    .select("user_id", F.col("u_long").cast("int").alias("u_int"))
+)
+i_idx = (
+    interactions.select("product_id").distinct().rdd
+    .map(lambda r: r[0]).zipWithIndex()
+    .toDF(["product_id", "i_long"])
+    .select("product_id", F.col("i_long").cast("int").alias("i_int"))
+)
 als_train = interactions.join(u_idx, "user_id").join(i_idx, "product_id").select("u_int", "i_int", F.col("rating").cast("float"))
 
 als = ALS(
@@ -408,12 +588,11 @@ als = ALS(
 )
 als_model = als.fit(als_train)
 
-# Evaluate Top-10 Recall on Warm Apr 2020 buyers
-eval_buys = spark.sql('''
+eval_buys = spark.sql(f'''
     SELECT DISTINCT user_id, product_id
     FROM silver_events
-    WHERE event_ts >= TIMESTAMP '2020-04-01 00:00:00'
-      AND event_ts < TIMESTAMP '2020-05-01 00:00:00'
+    WHERE event_ts >= TIMESTAMP '{als_cutoff}'
+      AND event_ts < TIMESTAMP '{als_eval_end}'
       AND event_type = 'purchase' AND NOT is_bot_user
 ''')
 warm_eval_users = eval_buys.select("user_id").distinct().join(u_idx, "user_id").limit(20000)
@@ -433,7 +612,7 @@ recall_val = (
 )
 print(f"✓ PySpark MLlib Implicit ALS (Warm Eval Users) Recall@10 = {float(recall_val or 0):.4f}")
 
-# 2. Strict Point-in-Time Temporal Purchase Propensity (GBTClassifier)
+# 2. Dự báo mua hàng chuẩn thời gian (Strict Point-in-Time GBTClassifier)
 def spark_purchase_window(feat_start, cutoff_ts, label_end):
     df_w = spark.sql(f'''
         WITH hist AS (
@@ -465,13 +644,14 @@ def spark_purchase_window(feat_start, cutoff_ts, label_end):
         SELECT u.*, COALESCE(lbl.label, 0.0) AS label, lbl.min_label_ts
         FROM u LEFT JOIN lbl ON u.user_id = lbl.user_id
     ''')
-    assert df_w.filter(F.col("max_feature_ts") >= F.lit(cutoff_ts)).count() == 0, "LEAKAGE DETECTED!"
+    assert df_w.filter(F.col("max_feature_ts") >= F.to_timestamp(F.lit(cutoff_ts))).count() == 0, "PHÁT HIỆN RÒ RỈ THỜI GIAN!"
     return df_w
 
-train_p = spark_purchase_window("2019-10-01 00:00:00", "2020-01-01 00:00:00", "2020-02-01 00:00:00").unionByName(
-    spark_purchase_window("2019-11-01 00:00:00", "2020-02-01 00:00:00", "2020-03-01 00:00:00")
-)
-test_p = spark_purchase_window("2020-01-01 00:00:00", "2020-04-01 00:00:00", "2020-05-01 00:00:00")
+train_p = None
+for fs, ct, le in gbt_train_windows:
+    w_df = spark_purchase_window(fs, ct, le)
+    train_p = w_df if train_p is None else train_p.unionByName(w_df)
+test_p = spark_purchase_window(*gbt_test_window)
 
 feat_cols = ["days_since_last_event", "events_90d", "views_90d", "carts_90d", "purchases_90d", "gmv_90d", "avg_price_90d", "unique_products_90d", "sessions_90d"]
 va = VectorAssembler(inputCols=feat_cols, outputCol="features", handleInvalid="keep")
@@ -481,19 +661,20 @@ preds_oot = gbt_model.transform(test_p)
 
 roc_auc = BinaryClassificationEvaluator(metricName="areaUnderROC").evaluate(preds_oot)
 pr_auc = BinaryClassificationEvaluator(metricName="areaUnderPR").evaluate(preds_oot)
-print(f"✓ PySpark MLlib GBTClassifier (Apr 2020 OOT) | PR-AUC={pr_auc:.4f} | ROC-AUC={roc_auc:.4f}")
+print(f"✓ PySpark MLlib GBTClassifier (OOT Holdout) | PR-AUC={pr_auc:.4f} | ROC-AUC={roc_auc:.4f}")
 
-# Save PySpark summary metrics to Google Drive
 metrics_out = DRIVE_PROJECT_DIR / "artifacts" / "metrics"
 metrics_out.mkdir(parents=True, exist_ok=True)
 (metrics_out / "pyspark_colab_metrics.json").write_text(json.dumps({
     "engine": "pyspark_colab",
-    "kmeans_k_selection": k_results,
+    "n_months_loaded": n_months,
+    "als_cutoff": als_cutoff,
+    "kmeans_k_selection": globals().get("k_results", []),
     "als_warm_recall_at_10": round(float(recall_val or 0.0), 5),
-    "gbt_oot_apr2020_pr_auc": round(float(pr_auc), 5),
-    "gbt_oot_apr2020_roc_auc": round(float(roc_auc), 5),
+    "gbt_oot_pr_auc": round(float(pr_auc), 5),
+    "gbt_oot_roc_auc": round(float(roc_auc), 5),
 }, indent=2))
-print(f"✓ Saved all Colab Gold & PySpark metrics to {DRIVE_PROJECT_DIR}")
+print(f"✓ Đã lưu toàn bộ Gold Marts & PySpark metrics về {DRIVE_PROJECT_DIR}")
 """
 
 

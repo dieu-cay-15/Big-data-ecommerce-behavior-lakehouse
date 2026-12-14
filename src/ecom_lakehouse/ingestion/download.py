@@ -176,6 +176,7 @@ def generate_synthetic_lakehouse(
 
         year, month = map(int, spec.id.split("-"))
         n_days = calendar.monthrange(year, month)[1]
+        month_max_dt = datetime(year, month, n_days, 23, 59, 59)
         is_covid = spec.id in ("2020-03", "2020-04")
         # Seasonal volume boost in Nov (Black Friday), Dec (Holidays), Mar-Apr (COVID lockdown)
         month_activity_mult = {
@@ -297,7 +298,7 @@ def generate_synthetic_lakehouse(
                         rows.append(rows[-1])
 
                     if rng.random() < cart_prob:
-                        t_cur += timedelta(seconds=int(rng.integers(15, 120)))
+                        t_cur = min(month_max_dt, t_cur + timedelta(seconds=int(rng.integers(15, 120))))
                         rows.append((
                             t_cur.strftime("%Y-%m-%d %H:%M:%S UTC"),
                             "cart",
@@ -310,7 +311,7 @@ def generate_synthetic_lakehouse(
                             sess_id,
                         ))
                         if rng.random() < buy_given_cart_prob:
-                            t_cur += timedelta(seconds=int(rng.integers(20, 180)))
+                            t_cur = min(month_max_dt, t_cur + timedelta(seconds=int(rng.integers(20, 180))))
                             rows.append((
                                 t_cur.strftime("%Y-%m-%d %H:%M:%S UTC"),
                                 "purchase",
@@ -322,7 +323,7 @@ def generate_synthetic_lakehouse(
                                 uid,
                                 sess_id,
                             ))
-                    t_cur += timedelta(seconds=int(rng.integers(25, 240)))
+                    t_cur = min(month_max_dt, t_cur + timedelta(seconds=int(rng.integers(25, 240))))
 
         # Sort chronologically just like real REES46 clickstream logs
         rows.sort(key=lambda r: r[0])

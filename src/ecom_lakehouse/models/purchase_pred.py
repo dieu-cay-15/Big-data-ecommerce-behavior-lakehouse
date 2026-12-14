@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import inspect
 import json
+import warnings
 from typing import Any
 
 import joblib
@@ -183,13 +185,18 @@ def train_purchase_propensity(
     lgbm_params.setdefault("scale_pos_weight", min(20.0, neg_count / pos_count))
 
     lgbm_model = lgb.LGBMClassifier(**lgbm_params)
-    lgbm_model.fit(
-        X_train,
-        y_train,
-        eval_set=[(X_val, y_val)],
-        categorical_feature=PURCHASE_CATEGORICAL_FEATURES,
-        callbacks=[lgb.early_stopping(stopping_rounds=40, verbose=False)],
-    )
+    fit_params = inspect.signature(lgbm_model.fit).parameters
+    fit_kwargs: dict[str, Any] = {
+        "categorical_feature": PURCHASE_CATEGORICAL_FEATURES,
+        "callbacks": [lgb.early_stopping(stopping_rounds=40, verbose=False)],
+    }
+    if "eval_X" in fit_params and "eval_y" in fit_params:
+        fit_kwargs["eval_X"] = (X_val,)
+        fit_kwargs["eval_y"] = (y_val,)
+    else:
+        fit_kwargs["eval_set"] = [(X_val, y_val)]
+
+    lgbm_model.fit(X_train, y_train, **fit_kwargs)
 
     val_prob_lgb_raw = lgbm_model.predict_proba(X_val)[:, 1]
     test_prob_lgb_raw = lgbm_model.predict_proba(X_test)[:, 1]
@@ -202,8 +209,10 @@ def train_purchase_propensity(
     # 4. SHAP Global Feature Importance on a sample of Out-of-Time Test users
     shap_sample_n = min(1500, len(X_test))
     X_shap = X_test.sample(n=shap_sample_n, random_state=seed)
-    explainer = shap.TreeExplainer(lgbm_model)
-    shap_vals = explainer.shap_values(X_shap)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="LightGBM binary classifier with TreeExplainer")
+        explainer = shap.TreeExplainer(lgbm_model)
+        shap_vals = explainer.shap_values(X_shap)
     if isinstance(shap_vals, list):
         shap_arr = np.asarray(shap_vals[1])
     elif shap_vals.ndim == 3:

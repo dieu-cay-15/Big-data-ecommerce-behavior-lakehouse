@@ -212,14 +212,14 @@ def build_purchase_window_dataset(
                 LEFT JOIN user_top_cat tc ON u.user_id = tc.user_id AND tc.rn = 1
                 LEFT JOIN cat_priors cp ON COALESCE(tc.top_cat_l1, 'unknown') = cp.cat_l1
                 LEFT JOIN future_labels l ON u.user_id = l.user_id
-            ) TO '{str(out_path).replace("\\", "/")}' (FORMAT PARQUET, COMPRESSION 'ZSTD');
+            ) TO '{out_path.as_posix()}' (FORMAT PARQUET, COMPRESSION 'ZSTD');
             """
         )
 
         stats = con.execute(
             f"""
             SELECT COUNT(*), AVG(target_purchase_next_30d)
-            FROM read_parquet('{str(out_path).replace("\\", "/")}')
+            FROM read_parquet('{out_path.as_posix()}')
             """
         ).fetchone()
     finally:

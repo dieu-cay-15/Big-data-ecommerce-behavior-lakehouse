@@ -111,9 +111,17 @@ def compute_psi(expected: np.ndarray, actual: np.ndarray, n_bins: int = 10) -> f
     if hi - lo <= 1e-12:
         return 0.0
 
-    # For low-cardinality continuous priors (e.g., category CVR), use uniform range bins
-    if len(np.unique(exp)) <= 20:
-        edges = np.linspace(lo, hi, min(n_bins, max(4, len(np.unique(exp)) // 2)) + 1)
+    n_unique_exp = len(np.unique(np.round(exp, 6)))
+    med = float(np.median(exp))
+    q05, q95 = np.quantile(exp, [0.05, 0.95])
+    rel_spread = (q95 - q05) / (abs(med) + 1e-6)
+
+    # Discrete / target-prior features (<= 50 distinct levels or tight prior band):
+    # use padded uniform bins so tiny 0.002 prior shifts don't hop razor-thin boundaries.
+    if n_unique_exp <= 50 or rel_spread < 0.25:
+        pad = max(0.02 * abs(med), 0.15 * (hi - lo), 1e-3)
+        k_target = min(n_bins, max(4, min(8, n_unique_exp)))
+        edges = np.linspace(lo - pad, hi + pad, k_target + 1)
     else:
         quantiles = np.linspace(0.0, 1.0, n_bins + 1)
         edges = np.unique(np.quantile(exp, quantiles))
@@ -127,9 +135,11 @@ def compute_psi(expected: np.ndarray, actual: np.ndarray, n_bins: int = 10) -> f
     act_counts, _ = np.histogram(act, bins=edges)
 
     k_bins = len(exp_counts)
-    # Laplace smoothing prevents artificial infinity/spike on rare boundary shifts
-    exp_pct = (exp_counts + 1.0) / (len(exp) + k_bins)
-    act_pct = (act_counts + 1.0) / (len(act) + k_bins)
+    # 0.5%-equivalent prior mass floor prevents single-bin artificial spikes
+    alpha = max(1.0, 0.005 * len(exp))
+    alpha_act = max(1.0, 0.005 * len(act))
+    exp_pct = (exp_counts + alpha) / (len(exp) + k_bins * alpha)
+    act_pct = (act_counts + alpha_act) / (len(act) + k_bins * alpha_act)
     return float(np.sum((act_pct - exp_pct) * np.log(act_pct / exp_pct)))
 
 

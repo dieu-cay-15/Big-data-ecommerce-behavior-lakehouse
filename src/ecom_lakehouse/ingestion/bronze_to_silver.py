@@ -17,8 +17,17 @@ from ecom_lakehouse.config import (
 console = Console()
 
 
+def silver_month_dir(settings: RuntimeSettings, month_id: str) -> Path:
+    return settings.silver_dir / f"year_month={month_id}"
+
+
 def silver_partition_path(settings: RuntimeSettings, month_id: str) -> Path:
-    return settings.silver_dir / f"year_month={month_id}" / "events.parquet"
+    return silver_month_dir(settings, month_id) / "events.parquet"
+
+
+def silver_month_has_parquet(settings: RuntimeSettings, month_id: str) -> bool:
+    d = silver_month_dir(settings, month_id)
+    return d.exists() and any(d.glob("*.parquet"))
 
 
 def process_month_bronze_to_silver(
@@ -52,69 +61,51 @@ def process_month_bronze_to_silver(
     t0 = time.perf_counter()
     con = create_duckdb_connection(settings, cfg)
     try:
-        in_sql = str(bronze_path).replace("\\", "/")
-        out_sql = str(out_path).replace("\\", "/")
+        in_sql = bronze_path.as_posix()
+        out_sql = out_path.as_posix()
         compression = str(cfg.duckdb.get("parquet_compression", "ZSTD"))
         row_group_size = int(cfg.duckdb.get("parquet_row_group_size", 250000))
 
         rules = cfg.bot_rules
         valid_events_sql = ", ".join(f"'{e}'" for e in cfg.valid_event_types)
 
-        # Count raw input rows first for exact auditability
-        raw_rows = int(
-            con.execute(
-                f"""
-                SELECT COUNT(*) FROM read_csv(
-                    '{in_sql}',
-                    header=true,
-                    columns={{
-                        'event_time': 'VARCHAR',
-                        'event_type': 'VARCHAR',
-                        'product_id': 'VARCHAR',
-                        'category_id': 'VARCHAR',
-                        'category_code': 'VARCHAR',
-                        'brand': 'VARCHAR',
-                        'price': 'VARCHAR',
-                        'user_id': 'VARCHAR',
-                        'user_session': 'VARCHAR'
-                    }},
-                    ignore_errors=true
-                )
-                """
-            ).fetchone()[0]
+        # Single-pass gzip decompression into out-of-core DuckDB temp table
+        con.execute(
+            f"""
+            CREATE TEMP TABLE raw_cast AS
+            SELECT
+                TRY_CAST(REPLACE(TRIM(event_time), ' UTC', '') AS TIMESTAMP) AS event_ts,
+                LOWER(TRIM(event_type)) AS event_type,
+                TRY_CAST(product_id AS BIGINT) AS product_id,
+                TRY_CAST(category_id AS BIGINT) AS category_id,
+                COALESCE(NULLIF(LOWER(TRIM(category_code)), ''), 'unknown') AS category_code,
+                COALESCE(NULLIF(LOWER(TRIM(brand)), ''), 'unknown') AS brand,
+                TRY_CAST(price AS DOUBLE) AS raw_price,
+                TRY_CAST(user_id AS BIGINT) AS user_id,
+                COALESCE(NULLIF(TRIM(user_session), ''), 'unknown_session') AS user_session
+            FROM read_csv(
+                '{in_sql}',
+                header=true,
+                columns={{
+                    'event_time': 'VARCHAR',
+                    'event_type': 'VARCHAR',
+                    'product_id': 'VARCHAR',
+                    'category_id': 'VARCHAR',
+                    'category_code': 'VARCHAR',
+                    'brand': 'VARCHAR',
+                    'price': 'VARCHAR',
+                    'user_id': 'VARCHAR',
+                    'user_session': 'VARCHAR'
+                }},
+                ignore_errors=true
+            );
+            """
         )
+        raw_rows = int(con.execute("SELECT COUNT(*) FROM raw_cast").fetchone()[0])
 
         etl_sql = f"""
         COPY (
-            WITH raw_cast AS (
-                SELECT
-                    TRY_CAST(REPLACE(TRIM(event_time), ' UTC', '') AS TIMESTAMP) AS event_ts,
-                    LOWER(TRIM(event_type)) AS event_type,
-                    TRY_CAST(product_id AS BIGINT) AS product_id,
-                    TRY_CAST(category_id AS BIGINT) AS category_id,
-                    COALESCE(NULLIF(LOWER(TRIM(category_code)), ''), 'unknown') AS category_code,
-                    COALESCE(NULLIF(LOWER(TRIM(brand)), ''), 'unknown') AS brand,
-                    TRY_CAST(price AS DOUBLE) AS raw_price,
-                    TRY_CAST(user_id AS BIGINT) AS user_id,
-                    COALESCE(NULLIF(TRIM(user_session), ''), 'unknown_session') AS user_session
-                FROM read_csv(
-                    '{in_sql}',
-                    header=true,
-                    columns={{
-                        'event_time': 'VARCHAR',
-                        'event_type': 'VARCHAR',
-                        'product_id': 'VARCHAR',
-                        'category_id': 'VARCHAR',
-                        'category_code': 'VARCHAR',
-                        'brand': 'VARCHAR',
-                        'price': 'VARCHAR',
-                        'user_id': 'VARCHAR',
-                        'user_session': 'VARCHAR'
-                    }},
-                    ignore_errors=true
-                )
-            ),
-            filtered AS (
+            WITH filtered AS (
                 SELECT *
                 FROM raw_cast
                 WHERE event_ts IS NOT NULL

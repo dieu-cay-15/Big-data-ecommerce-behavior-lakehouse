@@ -10,7 +10,7 @@ console = Console()
 
 
 def silver_glob(settings: RuntimeSettings) -> str:
-    return str(settings.silver_dir / "year_month=*" / "events.parquet").replace("\\", "/")
+    return (settings.silver_dir / "year_month=*" / "*.parquet").as_posix()
 
 
 def build_gold_marts(settings: RuntimeSettings, cfg: PipelineConfig) -> dict[str, Path]:
@@ -58,7 +58,7 @@ def build_gold_marts(settings: RuntimeSettings, cfg: PipelineConfig) -> dict[str
                 WHERE NOT is_bot_user
                 GROUP BY event_date, year_month
                 ORDER BY event_date
-            ) TO '{str(daily_path).replace("\\", "/")}' (FORMAT PARQUET, COMPRESSION 'ZSTD');
+            ) TO '{daily_path.as_posix()}' (FORMAT PARQUET, COMPRESSION 'ZSTD');
             """
         )
         outputs["daily_kpis"] = daily_path
@@ -69,7 +69,17 @@ def build_gold_marts(settings: RuntimeSettings, cfg: PipelineConfig) -> dict[str
         con.execute(
             f"""
             COPY (
-                WITH per_date_hour AS (
+                WITH distinct_dates AS (
+                    SELECT DISTINCT event_date, event_dow
+                    FROM read_parquet('{silver_sql}', hive_partitioning=true)
+                    WHERE NOT is_bot_user
+                ),
+                date_hour_grid AS (
+                    SELECT d.event_date, d.event_dow, CAST(h.event_hour AS TINYINT) AS event_hour
+                    FROM distinct_dates d
+                    CROSS JOIN (SELECT UNNEST(RANGE(0, 24)) AS event_hour) h
+                ),
+                per_date_hour AS (
                     SELECT
                         event_date,
                         event_dow,
@@ -84,8 +94,8 @@ def build_gold_marts(settings: RuntimeSettings, cfg: PipelineConfig) -> dict[str
                     GROUP BY event_date, event_dow, event_hour
                 )
                 SELECT
-                    event_dow,
-                    CASE event_dow
+                    g.event_dow,
+                    CASE g.event_dow
                         WHEN 1 THEN 'Monday'
                         WHEN 2 THEN 'Tuesday'
                         WHEN 3 THEN 'Wednesday'
@@ -94,17 +104,19 @@ def build_gold_marts(settings: RuntimeSettings, cfg: PipelineConfig) -> dict[str
                         WHEN 6 THEN 'Saturday'
                         WHEN 7 THEN 'Sunday'
                     END AS dow_name,
-                    event_hour,
-                    COUNT(DISTINCT event_date) AS n_calendar_days,
-                    ROUND(AVG(events), 2) AS avg_daily_events,
-                    ROUND(AVG(views), 2) AS avg_daily_views,
-                    ROUND(AVG(purchases), 2) AS avg_daily_purchases,
-                    ROUND(AVG(gmv), 2) AS avg_daily_gmv,
-                    ROUND(AVG(avg_price), 2) AS avg_price
-                FROM per_date_hour
-                GROUP BY event_dow, event_hour
-                ORDER BY event_dow, event_hour
-            ) TO '{str(hourly_dow_path).replace("\\", "/")}' (FORMAT PARQUET, COMPRESSION 'ZSTD');
+                    g.event_hour,
+                    COUNT(DISTINCT g.event_date) AS n_calendar_days,
+                    ROUND(AVG(COALESCE(p.events, 0)), 2) AS avg_daily_events,
+                    ROUND(AVG(COALESCE(p.views, 0)), 2) AS avg_daily_views,
+                    ROUND(AVG(COALESCE(p.purchases, 0)), 2) AS avg_daily_purchases,
+                    ROUND(AVG(COALESCE(p.gmv, 0.0)), 2) AS avg_daily_gmv,
+                    ROUND(COALESCE(AVG(p.avg_price), 0.0), 2) AS avg_price
+                FROM date_hour_grid g
+                LEFT JOIN per_date_hour p
+                  ON g.event_date = p.event_date AND g.event_hour = p.event_hour
+                GROUP BY g.event_dow, g.event_hour
+                ORDER BY g.event_dow, g.event_hour
+            ) TO '{hourly_dow_path.as_posix()}' (FORMAT PARQUET, COMPRESSION 'ZSTD');
             """
         )
         outputs["hourly_dow_normalized"] = hourly_dow_path
@@ -133,7 +145,7 @@ def build_gold_marts(settings: RuntimeSettings, cfg: PipelineConfig) -> dict[str
                 WHERE NOT is_bot_user
                 GROUP BY year_month, cat_l1, cat_l2
                 ORDER BY year_month, gmv DESC
-            ) TO '{str(cat_trends_path).replace("\\", "/")}' (FORMAT PARQUET, COMPRESSION 'ZSTD');
+            ) TO '{cat_trends_path.as_posix()}' (FORMAT PARQUET, COMPRESSION 'ZSTD');
             """
         )
         outputs["category_monthly_trends"] = cat_trends_path
@@ -149,7 +161,7 @@ def build_gold_marts(settings: RuntimeSettings, cfg: PipelineConfig) -> dict[str
                         SUM(events) AS events,
                         SUM(purchases) AS purchases,
                         SUM(gmv) AS gmv
-                    FROM read_parquet('{str(cat_trends_path).replace("\\", "/")}')
+                    FROM read_parquet('{cat_trends_path.as_posix()}')
                     WHERE cat_l1 != 'unknown'
                     GROUP BY year_month, cat_l1
                 ),
@@ -185,7 +197,7 @@ def build_gold_marts(settings: RuntimeSettings, cfg: PipelineConfig) -> dict[str
                   ON pre.cat_l1 = cov.cat_l1 AND cov.period = 'covid_mar_apr_2020'
                 WHERE pre.period = 'pre_covid_oct_feb'
                 ORDER BY gmv_pct_change DESC
-            ) TO '{str(covid_shift_path).replace("\\", "/")}' (FORMAT PARQUET, COMPRESSION 'ZSTD');
+            ) TO '{covid_shift_path.as_posix()}' (FORMAT PARQUET, COMPRESSION 'ZSTD');
             """
         )
         outputs["covid_category_shift"] = covid_shift_path
@@ -257,7 +269,7 @@ def build_gold_marts(settings: RuntimeSettings, cfg: PipelineConfig) -> dict[str
                 JOIN sizes s
                   ON c.cohort_type = s.cohort_type AND c.cohort_month = s.cohort_month
                 ORDER BY c.cohort_type, c.cohort_month, c.months_since_first
-            ) TO '{str(cohort_path).replace("\\", "/")}' (FORMAT PARQUET, COMPRESSION 'ZSTD');
+            ) TO '{cohort_path.as_posix()}' (FORMAT PARQUET, COMPRESSION 'ZSTD');
             """
         )
         outputs["cohort_retention"] = cohort_path
@@ -289,7 +301,7 @@ def build_gold_marts(settings: RuntimeSettings, cfg: PipelineConfig) -> dict[str
                 FROM read_parquet('{silver_sql}', hive_partitioning=true)
                 GROUP BY 1, 2
                 ORDER BY 1, 2
-            ) TO '{str(funnel_path).replace("\\", "/")}' (FORMAT PARQUET, COMPRESSION 'ZSTD');
+            ) TO '{funnel_path.as_posix()}' (FORMAT PARQUET, COMPRESSION 'ZSTD');
             """
         )
         outputs["funnel_summary"] = funnel_path
@@ -316,7 +328,7 @@ def build_gold_marts(settings: RuntimeSettings, cfg: PipelineConfig) -> dict[str
                 GROUP BY brand
                 ORDER BY gmv DESC
                 LIMIT 100
-            ) TO '{str(brand_path).replace("\\", "/")}' (FORMAT PARQUET, COMPRESSION 'ZSTD');
+            ) TO '{brand_path.as_posix()}' (FORMAT PARQUET, COMPRESSION 'ZSTD');
             """
         )
         outputs["brand_leaderboard"] = brand_path
@@ -338,7 +350,7 @@ def build_gold_marts(settings: RuntimeSettings, cfg: PipelineConfig) -> dict[str
                 FROM read_parquet('{silver_sql}', hive_partitioning=true)
                 WHERE NOT is_bot_user
                 GROUP BY product_id
-            ) TO '{str(catalog_path).replace("\\", "/")}' (FORMAT PARQUET, COMPRESSION 'ZSTD');
+            ) TO '{catalog_path.as_posix()}' (FORMAT PARQUET, COMPRESSION 'ZSTD');
             """
         )
         outputs["product_catalog"] = catalog_path

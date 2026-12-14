@@ -13,6 +13,7 @@ from sklearn.preprocessing import RobustScaler
 
 from ecom_lakehouse.config import PipelineConfig, RuntimeSettings
 from ecom_lakehouse.features.user_rfm import build_user_rfm_snapshot
+from ecom_lakehouse.ingestion.bronze_to_silver import silver_month_has_parquet
 
 console = Console()
 
@@ -110,19 +111,30 @@ def train_user_segmentation(
     sample_n = int(seg_cfg.get("sample_size_for_selection", 50000))
     seed = int(seg_cfg.get("random_state", 42))
 
-    # Build/load user-level RFM snapshots
+    # Build/load user-level RFM snapshots (gracefully skipping months outside available Silver range)
     snapshot_dfs: dict[str, pl.DataFrame] = {}
-    for m in months:
+    candidate_months = list(months)
+    available_silver = [m.id for m in cfg.months if silver_month_has_parquet(settings, m.id)]
+    if available_silver and not any(m in available_silver for m in candidate_months):
+        candidate_months = available_silver
+
+    for m in candidate_months:
         rfm_path = settings.features_dir / f"user_rfm_{m}.parquet"
         if not rfm_path.exists():
             rfm_path = build_user_rfm_snapshot(m, settings, cfg)
         df_m = pl.read_parquet(rfm_path)
+        if df_m.height == 0:
+            continue
         # Hard invariant: strictly 1 row per unique user_id (never event-level!)
         assert df_m.height == df_m["user_id"].n_unique(), (
             f"RFM snapshot {m} violated 1-row-per-user invariant: "
             f"{df_m.height} rows vs {df_m['user_id'].n_unique()} unique users"
         )
         snapshot_dfs[m] = df_m
+
+    if not snapshot_dfs:
+        raise RuntimeError("No non-empty User RFM snapshots could be built from available Silver data.")
+    months = list(snapshot_dfs.keys())
 
     # Fit scaler + KMeans on the latest reference snapshot (or largest snapshot)
     ref_month = months[-1]

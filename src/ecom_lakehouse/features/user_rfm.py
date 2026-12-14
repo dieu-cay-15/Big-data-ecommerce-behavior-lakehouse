@@ -87,10 +87,10 @@ def build_user_rfm_snapshot(
                 FROM window_events e
                 LEFT JOIN user_top_cat tc ON e.user_id = tc.user_id AND tc.rn = 1
                 GROUP BY e.user_id, tc.top_cat_l1
-            ) TO '{str(out_path).replace("\\", "/")}' (FORMAT PARQUET, COMPRESSION 'ZSTD');
+            ) TO '{out_path.as_posix()}' (FORMAT PARQUET, COMPRESSION 'ZSTD');
             """
         )
-        n_users = int(con.execute(f"SELECT COUNT(*) FROM read_parquet('{str(out_path).replace('\\', '/')}')").fetchone()[0])
+        n_users = int(con.execute(f"SELECT COUNT(*) FROM read_parquet('{out_path.as_posix()}')").fetchone()[0])
     finally:
         con.close()
 
