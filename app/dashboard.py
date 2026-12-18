@@ -243,7 +243,7 @@ def render_executive_page(gold: Path, daily_df: pd.DataFrame) -> None:
             format_func=lambda x: "Người Dùng Hoạt Động (Mọi Sự Kiện)" if x == "active_users" else "Khách Mua Lặp Lại (Đơn Mua)",
         )
         sub = cohort_df[cohort_df["cohort_type"] == (ctype or "active_users")]
-        piv_coh = sub.pivot(index="cohort_month", columns="months_since_first", values="retention_rate") * 100.0
+        piv_coh = sub.pivot(index="cohort_month", columns="months_since_first", values="retention_rate").astype(float) * 100.0
         fig_coh = px.imshow(
             piv_coh.round(1),
             text_auto=".1f",
