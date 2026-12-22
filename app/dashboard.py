@@ -101,6 +101,7 @@ def main() -> None:
             "3. Phân Khúc Khách Hàng & Chuyển Dịch",
             "4. Dự Báo Mua Hàng & Giám Sát Drift",
             "5. Demo Hệ Thống Gợi Ý Sản Phẩm",
+            "6. Độ Co Giãn Giá & Chiến Lược Thương Hiệu",
         ],
     )
 
@@ -131,8 +132,10 @@ def main() -> None:
         render_segmentation_page(gold, metrics_dir)
     elif page.startswith("4."):
         render_purchase_page(gold, metrics_dir)
-    else:
+    elif page.startswith("5."):
         render_recommender_page(gold, metrics_dir, models_dir)
+    else:
+        render_pricing_brand_page(gold)
 
 
 def render_executive_page(gold: Path, daily_df: pd.DataFrame) -> None:
@@ -636,6 +639,134 @@ def render_recommender_page(gold: Path, metrics_dir: Path, models_dir: Path) -> 
             recs, route = rec_model.recommend_for_basket(seed_pids, k=k)
             st.caption(f"Luồng gợi ý trực tiếp: `{route}`")
             st.dataframe(enrich_products(recs), use_container_width=True, hide_index=True)
+
+
+def render_pricing_brand_page(gold: Path) -> None:
+    st.title("Phân Tích Độ Co Giãn Giá & Ma Trận Chiến Lược Thương Hiệu")
+    st.caption("Khai thác trực tiếp bảng danh mục sản phẩm & bảng xếp hạng thương hiệu thực tế trên toàn bộ 7 tháng (411.7M sự kiện).")
+
+    brand_df = load_parquet_df(str(gold / "brand_leaderboard.parquet"))
+    cat_df = load_parquet_df(str(gold / "product_catalog.parquet"))
+
+    if (brand_df is None or brand_df.empty) and (cat_df is None or cat_df.empty):
+        st.info("Chưa tìm thấy `brand_leaderboard.parquet` hoặc `product_catalog.parquet` trong thư mục Gold.")
+        return
+
+    c1, c2, c3, c4 = st.columns(4)
+    if cat_df is not None and not cat_df.empty:
+        c1.metric("Tổng Sản Phẩm Danh Mục", f"{len(cat_df):,}")
+    if brand_df is not None and not brand_df.empty:
+        b_clean = brand_df.copy()
+        for col in ["gmv", "avg_price", "cvr"]:
+            b_clean[col] = b_clean[col].astype(float)
+        top_gmv = b_clean.sort_values("gmv", ascending=False).iloc[0]
+        top_vol = b_clean.sort_values("purchases", ascending=False).iloc[0]
+        top10_share = b_clean.sort_values("gmv", ascending=False).head(10)["gmv"].sum() / max(1.0, b_clean["gmv"].sum()) * 100.0
+        c2.metric(f"Dẫn Đầu Doanh Thu ({top_gmv['brand']})", _fmt_compact(float(top_gmv["gmv"]), "$"))
+        c3.metric(f"Dẫn Đầu Số Đơn ({top_vol['brand']})", _fmt_compact(float(top_vol["purchases"])))
+        c4.metric("Tập Trung GMV (Top 10 / Top 100)", f"{top10_share:.1f}%")
+
+        st.subheader("Ma Trận Hiệu Suất Thương Hiệu (Số Đơn Mua vs. Tỷ Lệ Chuyển Đổi)")
+        b_plot = b_clean[b_clean["brand"] != "unknown"].head(40).copy()
+        b_plot["cvr_pct"] = b_plot["cvr"] * 100.0
+        fig_bcg = px.scatter(
+            b_plot,
+            x="purchases",
+            y="cvr_pct",
+            size="gmv",
+            color="avg_price",
+            hover_name="brand",
+            log_x=True,
+            size_max=55,
+            color_continuous_scale="Viridis",
+            labels={
+                "purchases": "Tổng Đơn Mua (Thang Log)",
+                "cvr_pct": "Tỷ Lệ Chuyển Đổi View→Mua (%)",
+                "gmv": "GMV ($)",
+                "avg_price": "Giá Trung Bình ($)",
+            },
+        )
+        fig_bcg.update_layout(height=400)
+        st.plotly_chart(fig_bcg, use_container_width=True)
+
+    if cat_df is not None and not cat_df.empty:
+        st.divider()
+        st.subheader("Độ Co Giãn Giá & Phễu Chuyển Đổi Theo Phân Khúc Giá")
+        cats = ["Tất cả ngành hàng"] + sorted([c for c in cat_df["cat_l1"].dropna().unique().tolist() if c != "unknown"])
+        sel_cat = st.selectbox("Lọc Theo Ngành Hàng Cấp 1 (cat_l1)", cats)
+        sub = cat_df if sel_cat == "Tất cả ngành hàng" else cat_df[cat_df["cat_l1"] == sel_cat]
+        sub = sub.copy()
+        for col in ["median_price", "total_views", "total_carts", "total_purchases", "total_gmv"]:
+            sub[col] = sub[col].astype(float)
+
+        bins = [-0.01, 25.0, 100.0, 300.0, 800.0, float("inf")]
+        labels = ["<$25", "$25–$100", "$100–$300", "$300–$800", ">$800 (Cao cấp)"]
+        sub["price_tier"] = pd.cut(sub["median_price"], bins=bins, labels=labels)
+        tier_agg = sub.groupby("price_tier", observed=False, as_index=False).agg(
+            n_products=("product_id", "count"),
+            views=("total_views", "sum"),
+            carts=("total_carts", "sum"),
+            purchases=("total_purchases", "sum"),
+            gmv=("total_gmv", "sum"),
+        )
+        tier_agg["view_to_cart_pct"] = (tier_agg["carts"] / tier_agg["views"].clip(lower=1.0) * 100.0).round(2)
+        tier_agg["view_to_purchase_pct"] = (tier_agg["purchases"] / tier_agg["views"].clip(lower=1.0) * 100.0).round(2)
+
+        col_l, col_r = st.columns(2)
+        with col_l:
+            fig_tier = px.bar(
+                tier_agg,
+                x="price_tier",
+                y="view_to_purchase_pct",
+                color="gmv",
+                text_auto=".2f",
+                color_continuous_scale="Teal",
+                labels={"price_tier": "Phân Khúc Giá", "view_to_purchase_pct": "CVR View→Mua (%)", "gmv": "GMV ($)"},
+            )
+            fig_tier.update_layout(height=340)
+            st.plotly_chart(fig_tier, use_container_width=True)
+        with col_r:
+            st.dataframe(
+                tier_agg.rename(
+                    columns={
+                        "price_tier": "Phân Khúc Giá",
+                        "n_products": "Số Sản Phẩm",
+                        "views": "Lượt Xem",
+                        "carts": "Thêm Giỏ",
+                        "purchases": "Đơn Mua",
+                        "gmv": "GMV ($)",
+                        "view_to_cart_pct": "View→Cart (%)",
+                        "view_to_purchase_pct": "CVR (%)",
+                    }
+                ),
+                use_container_width=True,
+                hide_index=True,
+            )
+
+        st.subheader("Cơ Hội Tối Ưu Giá & Flash Sale (Xem Nhiều Nhưng Chốt Đơn Thấp)")
+        valid_sub = sub[sub["total_views"] >= 1000].copy()
+        if not valid_sub.empty:
+            valid_sub["cvr_pct"] = valid_sub["total_purchases"] / valid_sub["total_views"] * 100.0
+            med_cvr = float(valid_sub["cvr_pct"].median())
+            opp = valid_sub[valid_sub["cvr_pct"] < med_cvr * 0.5].copy()
+            opp["missed_orders_est"] = ((med_cvr - opp["cvr_pct"]) / 100.0 * opp["total_views"]).round(0).astype(int)
+            opp_top = opp.sort_values("missed_orders_est", ascending=False).head(15)[
+                ["product_id", "cat_l1", "cat_l2", "brand", "median_price", "total_views", "total_purchases", "cvr_pct", "missed_orders_est"]
+            ].rename(
+                columns={
+                    "product_id": "Mã SP",
+                    "cat_l1": "Ngành L1",
+                    "cat_l2": "Ngành L2",
+                    "brand": "Thương Hiệu",
+                    "median_price": "Giá Trung Vị ($)",
+                    "total_views": "Lượt Xem",
+                    "total_purchases": "Đơn Mua",
+                    "cvr_pct": "CVR (%)",
+                    "missed_orders_est": "Đơn Bỏ Lỡ Ước Tính",
+                }
+            )
+            st.caption(f"Trung vị CVR nhóm sản phẩm ≥1,000 lượt xem: **{med_cvr:.2f}%**. Các sản phẩm dưới đây có lượng xem lớn nhưng CVR < 50% trung vị:")
+            st.dataframe(opp_top, use_container_width=True, hide_index=True)
 
 
 if __name__ == "__main__":
