@@ -16,6 +16,7 @@ from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
 from sklearn.isotonic import IsotonicRegression
 from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import mean_absolute_error, r2_score, root_mean_squared_error
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
@@ -144,6 +145,7 @@ def train_purchase_propensity(
 
     X_train, cats = _to_lgbm_frame(train_df)
     y_train = train_df["target_purchase_next_30d"].to_numpy().astype(int)
+    gmv_train = train_df["future_gmv_30d"].to_numpy().astype(float)
 
     X_val, _ = _to_lgbm_frame(val_df, categories=cats)
     y_val = val_df["target_purchase_next_30d"].to_numpy().astype(int)
@@ -256,12 +258,58 @@ def train_purchase_propensity(
     decile_df = _build_decile_lift_table(y_test, test_prob_lgb_cal, gmv_test)
     decile_df.write_parquet(settings.gold_dir / "purchase_decile_lift.parquet", compression="zstd")
 
+    # 7. Two-Stage Expected LTV (Stage 2: E[GMV | Purchase]) -> P(mua) * E[GMV | mua]
+    buy_tr = (y_train == 1) & (gmv_train > 0)
+    buy_te = (y_test == 1) & (gmv_test > 0)
+    gmv_reg = None
+    expected_ltv_summary: dict[str, Any] = {}
+    if int(buy_tr.sum()) >= 20:
+        gmv_reg = lgb.LGBMRegressor(
+            n_estimators=200,
+            learning_rate=0.05,
+            num_leaves=31,
+            subsample=0.8,
+            colsample_bytree=0.8,
+            random_state=seed,
+            n_jobs=-1,
+            verbose=-1,
+        )
+        gmv_reg.fit(
+            X_train.loc[buy_tr],
+            np.log1p(gmv_train[buy_tr]),
+            categorical_feature=PURCHASE_CATEGORICAL_FEATURES,
+        )
+        pred_cond_gmv = np.expm1(np.clip(gmv_reg.predict(X_test), 0.0, 15.0))
+        expected_ltv_test = test_prob_lgb_cal * pred_cond_gmv
+        eltv_decile_df = _build_decile_lift_table(y_test, expected_ltv_test, gmv_test)
+        eltv_decile_df.write_parquet(settings.gold_dir / "purchase_expected_ltv_deciles.parquet", compression="zstd")
+
+        if int(buy_te.sum()) >= 5:
+            cond_rmse = float(root_mean_squared_error(gmv_test[buy_te], pred_cond_gmv[buy_te]))
+            cond_mae = float(mean_absolute_error(gmv_test[buy_te], pred_cond_gmv[buy_te]))
+            cond_r2 = float(r2_score(gmv_test[buy_te], pred_cond_gmv[buy_te]))
+        else:
+            cond_rmse, cond_mae, cond_r2 = 0.0, 0.0, 0.0
+
+        expected_ltv_summary = {
+            "n_train_buyers": int(buy_tr.sum()),
+            "n_test_buyers": int(buy_te.sum()),
+            "cond_gmv_rmse": round(cond_rmse, 2),
+            "cond_gmv_mae": round(cond_mae, 2),
+            "cond_gmv_r2": round(cond_r2, 4),
+            "top_10pct_gmv_captured_by_prob": float(decile_df.filter(pl.col("decile") == 1)["cum_gmv_captured_pct"][0]),
+            "top_10pct_gmv_captured_by_eltv": float(eltv_decile_df.filter(pl.col("decile") == 1)["cum_gmv_captured_pct"][0]),
+            "top_20pct_gmv_captured_by_prob": float(decile_df.filter(pl.col("decile") == 2)["cum_gmv_captured_pct"][0]),
+            "top_20pct_gmv_captured_by_eltv": float(eltv_decile_df.filter(pl.col("decile") == 2)["cum_gmv_captured_pct"][0]),
+        }
+
     # Persist artifacts
     model_path = settings.artifacts_dir / "models" / "purchase_propensity_lgbm.joblib"
     joblib.dump(
         {
             "lgbm_model": lgbm_model,
             "calibrator": calibrator,
+            "gmv_regressor": gmv_reg,
             "logreg_baseline": logreg,
             "numeric_features": PURCHASE_NUMERIC_FEATURES,
             "categorical_features": PURCHASE_CATEGORICAL_FEATURES,
@@ -289,6 +337,7 @@ def train_purchase_propensity(
         },
         "top_5_shap_features": shap_df.head(5).to_dicts(),
         "max_feature_psi": float(psi_df["psi_train_vs_apr2020"].max()) if psi_df.height else 0.0,
+        "expected_ltv_two_stage": expected_ltv_summary,
     }
     metrics_path = settings.artifacts_dir / "metrics" / "purchase_metrics.json"
     metrics_path.write_text(json.dumps(metrics, indent=2), encoding="utf-8")

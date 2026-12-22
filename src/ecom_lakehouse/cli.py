@@ -9,6 +9,7 @@ from ecom_lakehouse.analytics.gold_marts import build_gold_marts
 from ecom_lakehouse.config import load_settings
 from ecom_lakehouse.ingestion.bronze_to_silver import build_all_silver
 from ecom_lakehouse.ingestion.download import download_month, generate_synthetic_lakehouse
+from ecom_lakehouse.models.cart_abandonment import train_cart_abandonment
 from ecom_lakehouse.models.purchase_pred import train_purchase_propensity
 from ecom_lakehouse.models.recommender import train_and_evaluate_recommender
 from ecom_lakehouse.models.segmentation import train_user_segmentation
@@ -105,16 +106,27 @@ def train_rec_cmd(
     train_and_evaluate_recommender(settings, cfg, rebuild_features=rebuild_features)
 
 
+@app.command("train-cart-abandonment")
+def train_cart_abandonment_cmd(
+    rebuild_features: bool = typer.Option(False, help="Tạo lại toàn bộ bảng đặc trưng phiên."),
+    data_root: Path | None = typer.Option(None, help="Ghi đè thư mục DATA_ROOT."),
+) -> None:
+    """Huấn luyện mô hình dự báo bỏ giỏ hàng trong phiên (tại thời điểm cart đầu tiên)."""
+    settings, cfg = load_settings(data_root=data_root)
+    train_cart_abandonment(settings, cfg, rebuild_features=rebuild_features)
+
+
 @app.command("train-all")
 def train_all_cmd(
     rebuild_features: bool = typer.Option(False, help="Tạo lại toàn bộ bảng đặc trưng trước khi huấn luyện."),
     data_root: Path | None = typer.Option(None, help="Ghi đè thư mục DATA_ROOT."),
 ) -> None:
-    """Chạy tuần tự cả 3 đường ống huấn luyện ML cốt lõi."""
+    """Chạy tuần tự các đường ống huấn luyện ML cốt lõi."""
     settings, cfg = load_settings(data_root=data_root)
     train_user_segmentation(settings, cfg)
     train_purchase_propensity(settings, cfg, rebuild_features=rebuild_features)
     train_and_evaluate_recommender(settings, cfg, rebuild_features=rebuild_features)
+    train_cart_abandonment(settings, cfg, rebuild_features=rebuild_features)
 
 
 @app.command("export-colab-bundle")

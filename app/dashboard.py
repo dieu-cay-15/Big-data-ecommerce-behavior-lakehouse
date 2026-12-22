@@ -102,6 +102,7 @@ def main() -> None:
             "4. Dự Báo Mua Hàng & Giám Sát Drift",
             "5. Demo Hệ Thống Gợi Ý Sản Phẩm",
             "6. Độ Co Giãn Giá & Chiến Lược Thương Hiệu",
+            "7. Dự Báo Bỏ Giỏ Hàng Trong Phiên",
         ],
     )
 
@@ -134,8 +135,10 @@ def main() -> None:
         render_purchase_page(gold, metrics_dir)
     elif page.startswith("5."):
         render_recommender_page(gold, metrics_dir, models_dir)
-    else:
+    elif page.startswith("6."):
         render_pricing_brand_page(gold)
+    else:
+        render_cart_abandonment_page(gold, metrics_dir)
 
 
 def render_executive_page(gold: Path, daily_df: pd.DataFrame) -> None:
@@ -452,15 +455,27 @@ def render_purchase_page(gold: Path, metrics_dir: Path) -> None:
 
     if decile_df is not None and not decile_df.empty:
         st.subheader("Mô Phỏng Nhắm Mục Tiêu & ROI Chiến Dịch Marketing (Holdout T04/2020)")
+        eltv_df = load_parquet_df(str(gold / "purchase_expected_ltv_deciles.parquet"))
+        active_decile_df = decile_df
+        if eltv_df is not None and not eltv_df.empty:
+            rank_mode = st.segmented_control(
+                "Chiến Lược Xếp Hạng Khách Hàng",
+                options=["prob", "eltv"],
+                default="eltv",
+                format_func=lambda x: "Theo Xác Suất P(mua)" if x == "prob" else "Two-Stage Expected LTV: P(mua) × E[GMV | mua]",
+            )
+            if rank_mode != "prob":
+                active_decile_df = eltv_df
+
         s1, s2, s3 = st.columns(3)
         top_deciles = s1.slider("Nhắm Top N Phân Vị (Decile)", min_value=1, max_value=10, value=2)
         margin_pct = s2.slider("Biên Lợi Nhuận Gộp (%)", min_value=5, max_value=50, value=20)
         contact_cost = s3.slider("Chi Phí Tiếp Cận / Khách Hàng ($)", min_value=0.5, max_value=20.0, value=2.0, step=0.5)
 
-        targeted = decile_df[decile_df["decile"] <= top_deciles]
+        targeted = active_decile_df[active_decile_df["decile"] <= top_deciles]
         n_targeted = int(targeted["n_users"].sum())
         captured_gmv = float(targeted["segment_gmv"].sum())
-        total_gmv = float(decile_df["segment_gmv"].sum())
+        total_gmv = float(active_decile_df["segment_gmv"].sum())
         cost = n_targeted * contact_cost
         gross_profit = captured_gmv * (margin_pct / 100.0)
         net_profit = gross_profit - cost
@@ -473,7 +488,7 @@ def render_purchase_page(gold: Path, metrics_dir: Path) -> None:
         m4.metric("Lợi Nhuận Ròng Ước Tính", f"${net_profit:,.0f}", delta=f"ROI {roi_pct:,.0f}%")
 
         fig_lift = px.bar(
-            decile_df,
+            active_decile_df,
             x="decile",
             y="lift_vs_random",
             color="cum_gmv_captured_pct",
@@ -767,6 +782,61 @@ def render_pricing_brand_page(gold: Path) -> None:
             )
             st.caption(f"Trung vị CVR nhóm sản phẩm ≥1,000 lượt xem: **{med_cvr:.2f}%**. Các sản phẩm dưới đây có lượng xem lớn nhưng CVR < 50% trung vị:")
             st.dataframe(opp_top, use_container_width=True, hide_index=True)
+
+
+def render_cart_abandonment_page(gold: Path, metrics_dir: Path) -> None:
+    st.title("Dự Báo Bỏ Giỏ Hàng Trong Phiên (In-Session Cart Abandonment)")
+    st.caption("Dự báo ngay tại thời điểm khách bấm `cart` đầu tiên trong phiên (0 rò rỉ tương lai) để kích hoạt popup voucher giữ chân.")
+
+    ca_metrics = load_json_file(str(metrics_dir / "cart_abandonment_metrics.json"))
+    shap_df = load_parquet_df(str(gold / "cart_abandonment_shap.parquet"))
+    thr_df = load_parquet_df(str(gold / "cart_abandonment_thresholds.parquet"))
+
+    if ca_metrics is None:
+        st.info("Hãy chạy `uv run ecom train-cart-abandonment` để huấn luyện mô hình dự báo bỏ giỏ hàng trong phiên.")
+        return
+
+    oot = ca_metrics["test_apr2020_oot"]
+    lgb_cal = oot["lightgbm_calibrated"]
+    lr = oot["logistic_regression"]
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("OOT T04/2020 PR-AUC", f"{lgb_cal['pr_auc']:.4f}", delta=f"{lgb_cal['pr_auc'] - lr['pr_auc']:+.4f} vs LogReg")
+    c2.metric("OOT T04/2020 ROC-AUC", f"{lgb_cal['roc_auc']:.4f}", delta=f"{lgb_cal['roc_auc'] - lr['roc_auc']:+.4f} vs LogReg")
+    c3.metric("Brier Score Hiệu Chỉnh", f"{lgb_cal['brier_score']:.4f}")
+    c4.metric("Số Phiên Kiểm Định OOT", f"{ca_metrics.get('n_test_sessions', 0):,}")
+
+    col1, col2 = st.columns(2)
+    with col1:
+        st.subheader("Yếu Tố Ảnh Hưởng Đến Bỏ Giỏ Hàng (SHAP)")
+        if shap_df is not None and not shap_df.empty:
+            top_s = shap_df.sort_values("mean_abs_shap", ascending=True)
+            fig_s = px.bar(
+                top_s,
+                x="mean_abs_shap",
+                y="feature",
+                orientation="h",
+                color="mean_abs_shap",
+                color_continuous_scale="Oranges",
+                labels={"mean_abs_shap": "Giá Trị |SHAP| Trung Bình", "feature": "Đặc Trưng Phiên"},
+            )
+            fig_s.update_layout(height=360, coloraxis_showscale=False, yaxis_title="")
+            st.plotly_chart(fig_s, use_container_width=True)
+
+    with col2:
+        st.subheader("Đánh Đổi Ngưỡng Kích Hoạt Popup Giữ Chân")
+        if thr_df is not None and not thr_df.empty:
+            sel_thr = st.select_slider(
+                "Chọn Ngưỡng Xác Suất Bỏ Giỏ Để Bật Popup Voucher",
+                options=thr_df["threshold"].tolist(),
+                value=0.60 if 0.60 in thr_df["threshold"].tolist() else thr_df["threshold"].iloc[len(thr_df) // 2],
+            )
+            row = thr_df[thr_df["threshold"] == sel_thr].iloc[0]
+            k1, k2, k3 = st.columns(3)
+            k1.metric("Phiên Bật Popup", f"{int(row['flagged_sessions']):,} ({row['flagged_pct']:.1f}%)")
+            k2.metric("Precision / Recall", f"{row['precision']*100:.1f}% / {row['recall']*100:.1f}%")
+            k3.metric("GMV Giỏ Hàng Rủi Ro", _fmt_compact(float(row["at_risk_gmv"]), "$"))
+            st.dataframe(thr_df, use_container_width=True, hide_index=True)
 
 
 if __name__ == "__main__":

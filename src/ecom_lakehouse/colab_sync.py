@@ -753,8 +753,59 @@ seg_metrics_out.mkdir(parents=True, exist_ok=True)
     "chosen_silhouette": round(float(best_sil), 5),
     "k_selection": k_results,
 }, indent=2))
+
+# Multi-month Segment Migration (prev_snapshot -> snapshot_month) using fitted PipelineModel
+from datetime import datetime as _dt
+avail_rfm_months = sorted([r["year_month"] for r in spark.sql("SELECT DISTINCT year_month FROM clean_human_events").collect()])
+if len(avail_rfm_months) >= 4:
+    prev_ym = avail_rfm_months[-3]
+    prev_end_dt = _dt.strptime(prev_ym + "-01", "%Y-%m-%d").replace(day=1) + timedelta(days=32)
+    prev_end = prev_end_dt.replace(day=1).strftime("%Y-%m-%d 00:00:00")
+    prev_start_dt = (prev_end_dt.replace(day=1) - timedelta(days=92)).replace(day=1)
+    prev_start = prev_start_dt.strftime("%Y-%m-%d 00:00:00")
+    prev_rfm = spark.sql(f'''
+        SELECT
+            user_id,
+            DATEDIFF(TIMESTAMP '{prev_end}', MAX(event_ts)) AS recency_days,
+            GREATEST(1, APPROX_COUNT_DISTINCT(user_session, 0.03)) AS n_sessions,
+            SUM(CASE WHEN event_type = 'view' THEN 1 ELSE 0 END) AS n_views,
+            SUM(CASE WHEN event_type = 'cart' THEN 1 ELSE 0 END) AS n_carts,
+            GREATEST(0, SUM(CASE WHEN event_type = 'cart' THEN 1 ELSE 0 END) - SUM(CASE WHEN event_type = 'remove_from_cart' THEN 1 ELSE 0 END)) AS net_carts,
+            SUM(CASE WHEN event_type = 'purchase' THEN 1 ELSE 0 END) AS n_purchases,
+            ROUND(SUM(CASE WHEN event_type = 'purchase' THEN price ELSE 0.0 END), 2) AS total_spend,
+            ROUND(COALESCE(AVG(CASE WHEN NOT is_price_imputed THEN price END), AVG(price)), 2) AS avg_viewed_price
+        FROM clean_human_events
+        WHERE year_month >= '{prev_start[:7]}' AND year_month <= '{prev_ym}'
+          AND event_ts >= TIMESTAMP '{prev_start}' AND event_ts < TIMESTAMP '{prev_end}'
+          AND PMOD(HASH(user_id), 1000) < 100
+        GROUP BY user_id
+    ''').withColumn("views_per_session", F.col("n_views") / F.greatest(F.col("n_sessions").cast("double"), F.lit(1.0)))
+    prev_log = prev_rfm
+    for c in cluster_cols:
+        prev_log = prev_log.withColumn(f"log_{c}", F.log1p(F.greatest(F.col(c).cast("double"), F.lit(0.0))))
+    prev_preds = best_model.transform(prev_log).select(
+        F.col("user_id"), label_map_expr[F.col("cluster_id")].alias("from_segment")
+    )
+    curr_preds = final_preds.filter(F.pmod(F.hash("user_id"), F.lit(1000)) < 100).select(
+        F.col("user_id"), label_map_expr[F.col("cluster_id")].alias("to_segment")
+    )
+    mig_pdf = (
+        prev_preds.join(curr_preds, on="user_id", how="inner")
+        .groupBy("from_segment", "to_segment")
+        .agg(F.count("*").alias("user_count"))
+        .toPandas()
+    )
+    if not mig_pdf.empty:
+        mig_pdf["transition"] = f"{prev_ym} -> {snapshot_month}"
+        mig_pdf["transition_prob"] = (
+            mig_pdf["user_count"] / mig_pdf.groupby("from_segment")["user_count"].transform("sum").clip(lower=1)
+        ).round(4)
+        mig_pdf[["transition", "from_segment", "to_segment", "user_count", "transition_prob"]].to_parquet(
+            GOLD_OUT / "segment_migration.parquet", compression="zstd", index=False
+        )
+
 rfm_log.unpersist()
-print("✓ Đã lưu gold/rfm_segments_summary.parquet, gold/segment_profiles.parquet, gold/rfm_users_sample.parquet & segmentation_metrics.json")
+print("✓ Đã lưu gold/rfm_segments_summary.parquet, gold/segment_profiles.parquet, gold/rfm_users_sample.parquet, segment_migration.parquet & segmentation_metrics.json")
 """
 
 ALS_AND_GBT_SPARK_CELL = """\
@@ -1083,7 +1134,7 @@ preds_oot.unpersist()
 print(f"✓ PySpark MLlib GBTClassifier (OOT Holdout) | PR-AUC={pr_auc:.4f} | ROC-AUC={roc_auc:.4f}")
 
 # 2B. Calibrated LightGBM + LogisticRegression + PSI Drift + Decile Lift (cho Streamlit Dashboard Page 4)
-tr_pd = train_p.select(*feat_cols, "label", "sample_weight").limit(800_000).toPandas().fillna(0.0).astype(float)
+tr_pd = train_p.select(*feat_cols, "label", "future_gmv_30d", "sample_weight").limit(800_000).toPandas().fillna(0.0).astype(float)
 te_pd = test_p.select(*feat_cols, "label", "future_gmv_30d").limit(500_000).toPandas().fillna(0.0).astype(float)
 train_p.unpersist()
 test_p.unpersist()
@@ -1118,6 +1169,31 @@ dec_agg["buyer_rate"] = dec_agg["buyers"] / dec_agg["n_users"]
 dec_agg["lift_vs_random"] = (dec_agg["buyer_rate"] / base_rate).round(3)
 dec_agg["cum_gmv_captured_pct"] = (dec_agg["segment_gmv"].cumsum() / max(1e-9, dec_agg["segment_gmv"].sum()) * 100.0).round(2)
 dec_agg.to_parquet(GOLD_OUT / "purchase_decile_lift.parquet", compression="zstd", index=False)
+
+# Two-Stage Expected LTV: E[GMV | Purchase] * P(mua)
+buy_tr_mask = (y_tr == 1) & (tr_pd["future_gmv_30d"].values > 0)
+buy_te_mask = (y_te == 1) & (te_pd["future_gmv_30d"].values > 0)
+eltv_summary = {}
+if int(buy_tr_mask.sum()) >= 20:
+    gmv_reg = lgb.LGBMRegressor(n_estimators=200, learning_rate=0.05, num_leaves=31, subsample=0.8, colsample_bytree=0.8, random_state=42, n_jobs=-1, verbose=-1)
+    gmv_reg.fit(X_tr[buy_tr_mask], np.log1p(tr_pd["future_gmv_30d"].values[buy_tr_mask]))
+    pred_cond_gmv = np.expm1(np.clip(gmv_reg.predict(X_te), 0.0, 15.0))
+    eltv_score = p_lgb * pred_cond_gmv
+    eltv_df = pd.DataFrame({"y": y_te, "p": eltv_score, "gmv": te_pd["future_gmv_30d"].values}).sort_values("p", ascending=False).reset_index(drop=True)
+    eltv_df["decile"] = pd.qcut(eltv_df.index, q=10, labels=list(range(1, 11))).astype(int)
+    eltv_agg = eltv_df.groupby("decile", as_index=False).agg(n_users=("y", "count"), buyers=("y", "sum"), segment_gmv=("gmv", "sum"))
+    eltv_agg["buyer_rate"] = eltv_agg["buyers"] / eltv_agg["n_users"]
+    eltv_agg["lift_vs_random"] = (eltv_agg["buyer_rate"] / base_rate).round(3)
+    eltv_agg["cum_gmv_captured_pct"] = (eltv_agg["segment_gmv"].cumsum() / max(1e-9, eltv_agg["segment_gmv"].sum()) * 100.0).round(2)
+    eltv_agg.to_parquet(GOLD_OUT / "purchase_expected_ltv_deciles.parquet", compression="zstd", index=False)
+    eltv_summary = {
+        "n_train_buyers": int(buy_tr_mask.sum()),
+        "n_test_buyers": int(buy_te_mask.sum()),
+        "top_10pct_gmv_captured_by_prob": float(dec_agg.loc[dec_agg["decile"] == 1, "cum_gmv_captured_pct"].iloc[0]),
+        "top_10pct_gmv_captured_by_eltv": float(eltv_agg.loc[eltv_agg["decile"] == 1, "cum_gmv_captured_pct"].iloc[0]),
+        "top_20pct_gmv_captured_by_prob": float(dec_agg.loc[dec_agg["decile"] == 2, "cum_gmv_captured_pct"].iloc[0]),
+        "top_20pct_gmv_captured_by_eltv": float(eltv_agg.loc[eltv_agg["decile"] == 2, "cum_gmv_captured_pct"].iloc[0]),
+    }
 
 # Calibration curve bins
 cal_bins = []
@@ -1159,6 +1235,7 @@ metrics_out.mkdir(parents=True, exist_ok=True)
     "n_train_rows": int(len(tr_pd)),
     "n_test_rows": int(len(te_pd)),
     "max_feature_psi": float(psi_df["psi_train_vs_apr2020"].max()),
+    "expected_ltv_two_stage": eltv_summary,
     "test_apr2020_oot": {
         "lightgbm_calibrated": {
             "pr_auc": round(lgb_pr, 5),

@@ -28,3 +28,6 @@ def test_purchase_propensity_temporal_training_and_artifacts(lakehouse_env):
     # Verify discrete priors (e.g. top_cat_l1_cvr_prior) do not produce artificial PSI > 1.0 spikes
     assert float(psi_df["psi_train_vs_apr2020"].max()) < 1.0
     assert decile_df.height == 10
+    eltv_df = pl.read_parquet(settings.gold_dir / "purchase_expected_ltv_deciles.parquet")
+    assert eltv_df.height == 10
+    assert "expected_ltv_two_stage" in metrics
