@@ -499,49 +499,58 @@ def render_purchase_page(gold: Path, metrics_dir: Path) -> None:
 def render_recommender_page(gold: Path, metrics_dir: Path, models_dir: Path) -> None:
     st.title("Hệ Thống Gợi Ý Sản Phẩm Lai & Demo Cold-Start Trực Tiếp")
     rec_metrics = load_json_file(str(metrics_dir / "recommender_metrics.json"))
+    colab_metrics = load_json_file(str(metrics_dir / "pyspark_colab_metrics.json"))
+    als_df = load_parquet_df(str(gold / "als_sample_recommendations.parquet"))
     catalog_df = load_parquet_df(str(gold / "product_catalog.parquet"))
     demo_users_df = load_parquet_df(str(gold / "recommender_demo_users.parquet"))
     rec_model = load_recommender_model(str(models_dir / "recommender_hybrid.joblib"))
 
-    if rec_metrics is None:
-        st.info("Hãy chạy `ecom train-recommender` để tạo bảng benchmark và mô hình gợi ý.")
+    if rec_metrics is None and als_df is None:
+        st.info("Hãy chạy `ecom train-recommender` hoặc đồng bộ `als_sample_recommendations.parquet` để xem kết quả gợi ý.")
         return
 
-    k = rec_metrics.get("top_k", 10)
-    st.subheader(f"Bảng Xếp Hạng Offline Top-{k} (Đánh Giá Trên Đơn Mua Thật Tháng 04/2020)")
-    eval_segment = st.segmented_control(
-        "Nhóm Đối Tượng Đánh Giá",
-        options=["warm_users", "all_users", "cold_users"],
-        default="warm_users",
-        format_func=lambda x: {"warm_users": "Khách Có Lịch Sử (Warm)", "all_users": "Toàn Bộ Khách Hàng", "cold_users": "Khách Mới (Cold-Start)"}[x],
-    )
-    seg_key = eval_segment or "warm_users"
-
-    bench_rows = []
-    for name, segs in rec_metrics["benchmarks"].items():
-        m = segs[seg_key]
-        bench_rows.append(
-            {
-                "Mô Hình": name,
-                f"Recall@{k}": m[f"recall@{k}"],
-                f"NDCG@{k}": m[f"ndcg@{k}"],
-                f"MAP@{k}": m[f"map@{k}"],
-                f"HitRate@{k}": m[f"hit_rate@{k}"],
-                f"Coverage@{k}": m[f"coverage@{k}"],
-            }
+    if rec_metrics is not None:
+        k = rec_metrics.get("top_k", 10)
+        st.subheader(f"Bảng Xếp Hạng Offline Top-{k} (Đánh Giá Trên Đơn Mua Thật Tháng 04/2020)")
+        eval_segment = st.segmented_control(
+            "Nhóm Đối Tượng Đánh Giá",
+            options=["warm_users", "all_users", "cold_users"],
+            default="warm_users",
+            format_func=lambda x: {"warm_users": "Khách Có Lịch Sử (Warm)", "all_users": "Toàn Bộ Khách Hàng", "cold_users": "Khách Mới (Cold-Start)"}[x],
         )
-    bench_df = pd.DataFrame(bench_rows)
-    col1, col2 = st.columns([1.2, 1.3])
-    with col1:
-        st.dataframe(bench_df, use_container_width=True, hide_index=True)
-    with col2:
-        melted = bench_df.melt(id_vars=["Mô Hình"], value_vars=[f"Recall@{k}", f"NDCG@{k}", f"HitRate@{k}"], var_name="Chỉ Số", value_name="Điểm")
-        fig_b = px.bar(melted, x="Mô Hình", y="Điểm", color="Chỉ Số", barmode="group", text_auto=".3f")
-        fig_b.update_layout(height=320, xaxis_title="")
-        st.plotly_chart(fig_b, use_container_width=True)
+        seg_key = eval_segment or "warm_users"
+
+        bench_rows = []
+        for name, segs in rec_metrics["benchmarks"].items():
+            m = segs[seg_key]
+            bench_rows.append(
+                {
+                    "Mô Hình": name,
+                    f"Recall@{k}": m[f"recall@{k}"],
+                    f"NDCG@{k}": m[f"ndcg@{k}"],
+                    f"MAP@{k}": m[f"map@{k}"],
+                    f"HitRate@{k}": m[f"hit_rate@{k}"],
+                    f"Coverage@{k}": m[f"coverage@{k}"],
+                }
+            )
+        bench_df = pd.DataFrame(bench_rows)
+        col1, col2 = st.columns([1.2, 1.3])
+        with col1:
+            st.dataframe(bench_df, use_container_width=True, hide_index=True)
+        with col2:
+            melted = bench_df.melt(id_vars=["Mô Hình"], value_vars=[f"Recall@{k}", f"NDCG@{k}", f"HitRate@{k}"], var_name="Chỉ Số", value_name="Điểm")
+            fig_b = px.bar(melted, x="Mô Hình", y="Điểm", color="Chỉ Số", barmode="group", text_auto=".3f")
+            fig_b.update_layout(height=320, xaxis_title="")
+            st.plotly_chart(fig_b, use_container_width=True)
+    else:
+        k = 10
 
     st.divider()
-    tab_warm, tab_cold = st.tabs(["Kiểm Tra Khách Hàng Có Lịch Sử (Warm)", "Mô Phỏng Phiên / Giỏ Hàng Trực Tiếp (Cold-Start)"])
+    tab_als, tab_warm, tab_cold = st.tabs([
+        "PySpark ALS 7 Tháng Thực (Colab)",
+        "Kiểm Tra Khách Hàng Có Lịch Sử (Warm)",
+        "Mô Phỏng Phiên / Giỏ Hàng Trực Tiếp (Cold-Start)",
+    ])
 
     cat_lookup = {}
     if catalog_df is not None:
@@ -563,6 +572,31 @@ def render_recommender_page(gold: Path, metrics_dir: Path, models_dir: Path) -> 
                 row["Mua Thật T04/2020?"] = "TRÚNG" if pid in hits else ""
             rows.append(row)
         return pd.DataFrame(rows)
+
+    with tab_als:
+        if als_df is not None and not als_df.empty:
+            if colab_metrics:
+                m1, m2, m3, m4 = st.columns(4)
+                m1.metric("Số Tháng Dữ Liệu (Colab)", f"{colab_metrics.get('n_months_loaded', 7)}")
+                m2.metric("ALS Warm Recall@10", f"{colab_metrics.get('als_warm_recall_at_10', 0.0):.4f}")
+                m3.metric("ALS Warm HitRate@10", f"{colab_metrics.get('als_warm_hit_rate_at_10', 0.0):.4f}")
+                m4.metric("Mốc Cắt Huấn Luyện", str(colab_metrics.get("als_cutoff", "2020-04-01"))[:10])
+            als_users = sorted(als_df["user_id"].unique().tolist())
+            sel_als_uid = st.selectbox("Chọn Mã Khách Hàng Từ Tập Mẫu PySpark ALS 7 Tháng", als_users)
+            u_als = als_df[als_df["user_id"] == sel_als_uid].sort_values("rec_rank").copy()
+            u_als = u_als.assign(
+                **{
+                    "Hạng": u_als["rec_rank"],
+                    "Mã SP": u_als["product_id"],
+                    "Danh Mục": u_als["cat_l1"].astype(str) + "." + u_als["cat_l2"].astype(str),
+                    "Thương Hiệu": u_als["brand"],
+                    "Giá ($)": u_als["median_price"].astype(float),
+                    "Điểm ALS": u_als["als_score"].astype(float).round(4),
+                }
+            )[["Hạng", "Mã SP", "Danh Mục", "Thương Hiệu", "Giá ($)", "Điểm ALS"]]
+            st.dataframe(u_als, use_container_width=True, hide_index=True)
+        else:
+            st.info("Chưa có `als_sample_recommendations.parquet` từ Colab.")
 
     with tab_warm:
         if demo_users_df is not None and not demo_users_df.empty:
