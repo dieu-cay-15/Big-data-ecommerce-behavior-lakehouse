@@ -1,170 +1,184 @@
-# Hệ Thống Lakehouse & Machine Learning Phân Tích Hành Vi Thương Mại Điện Tử Đa Danh Mục
+# Hệ Thống Lambda Medallion Lakehouse & Machine Learning Hành Vi Thương Mại Điện Tử (411.7 Triệu Sự Kiện)
 
-Dự án **Hybrid Medallion Lakehouse** (`DuckDB + Polars` chạy cục bộ out-of-core kết hợp `PySpark 3.5` trên Google Colab / Kaggle) và **Hệ thống Machine Learning chống rò rỉ dữ liệu (Leakage-Free ML)** cho bộ dữ liệu **REES46 / Kaggle Multi-Category Store kéo dài 7 tháng (`10/2019 – 04/2020`, ~411 triệu sự kiện tương tác, `16.46 GB` file nén `.csv.gz`)**.
+Nền tảng **Lambda Medallion Lakehouse** kết hợp **Xử lý Lô (Batch Layer: `DuckDB + Polars` out-of-core cục bộ & `PySpark 3.5+` AQE trên Google Colab)**, **Xử lý Luồng Thời Gian Thực (Speed Layer: `PySpark Structured Streaming` với Watermark & Cửa sổ trượt 5 phút)** và **Hệ sinh thái 6 Mô hình Machine Learning / Dự báo chống rò rỉ dữ liệu (Leakage-Free ML & Quantile Forecasting)** trên toàn bộ **7 tháng dữ liệu thực REES46 Multi-Category Store (`10/2019 – 04/2020`, `411,709,736` dòng thô → `410,325,299` dòng sạch, `$2.01B` GMV)**.
 
-Hệ thống được thiết kế để chạy mượt ngay trên **laptop 8 GB RAM** (nhờ cơ chế xử lý luồng tràn đĩa của DuckDB giới hạn bộ nhớ `4 GB`), đồng thời dùng chung **cùng một hợp đồng dữ liệu ZSTD Parquet (Silver/Gold)** với bộ **notebook PySpark 1-click trên Google Colab** để xử lý trọn vẹn quy mô 411 triệu dòng trên đám mây.
+Hệ thống được thiết kế để vừa chạy mượt trên **laptop 8 GB RAM** (nhờ cơ chế tràn đĩa của DuckDB giới hạn `4 GB` và bộ mô phỏng Micro-Batch Zero-Ops không cần cài Kafka/Docker), vừa chia sẻ **cùng hợp đồng dữ liệu ZSTD Parquet** với bộ **4 Notebook PySpark trên Google Colab** để xử lý trọn vẹn quy mô 411.7 triệu dòng và trình diễn trực tiếp trên **Streamlit Dashboard 10 trang**.
 
 ---
 
-## Kiến Trúc Hệ Thống
+## Kiến Trúc Lambda Medallion Lakehouse
 
 ```mermaid
 flowchart LR
-    subgraph Sources["1. Nguồn Dữ Liệu (7 Tháng, ~411 Triệu Sự Kiện)"]
-        R1["Mirror REES46 Open CDP (.csv.gz, 16.46 GB)"]
-        R2["Bộ Sinh Dữ Liệu Mô Phỏng 7 Tháng (CI / Smoke Test)"]
+    subgraph Sources["1. Nguồn Dữ Liệu (7 Tháng, 411.7M Dòng)"]
+        R1["REES46 Open CDP (.csv.gz, 16.46 GB)"]
+        R2["Bộ Sinh Mô Phỏng 7 Tháng (CI / Smoke Test)"]
     end
 
-    subgraph Bronze["2. Tầng Bronze (Không Giải Nén CSV)"]
-        B1["Phân Vùng Tháng .csv.gz (2019-Oct -> 2020-Apr)"]
+    subgraph Silver["2. Tầng Bronze -> Silver (ZSTD Parquet)"]
+        E1["Batch Cục Bộ: DuckDB Out-of-Core (<= 4GB RAM)"]
+        E2["Batch Đám Mây: PySpark AQE + pigz + BroadcastJoin"]
+        DQ["Cổng Kiểm Định DQ & Khử 640 Bot Toàn Cục"]
     end
 
-    subgraph Silver["3. Tầng Silver (ZSTD Parquet Theo Tháng)"]
-        E1["Động Cơ Cục Bộ: DuckDB Out-of-Core (<= 4GB RAM)"]
-        E2["Động Cơ Đám Mây: PySpark 3.5 AQE (Colab / Kaggle)"]
-        DQ["Cổng Kiểm Định Chất Lượng Dữ Liệu (JSON + Parquet)"]
+    subgraph Speed["3. Speed Layer (Structured Streaming)"]
+        ST["PySpark readStream + Watermark 10m + Window 5m"]
+        AL["Cảnh Báo Sập Thanh Toán / Flash-Sale (>3σ) / Bot Burst"]
     end
 
-    subgraph Gold["4. Tầng Gold & Feature Store Chuẩn Thời Gian"]
-        G1["Bảng Phân Tích Gold (KPI, Ngày/Giờ Chuẩn Hóa, Cohort, Dịch Chuyển COVID-19)"]
-        G2["Ảnh Chụp RFM Cấp Người Dùng (1 Dòng = 1 User Duy Nhất)"]
-        G3["Dữ Liệu ML Theo Mốc Cắt (Cutoff T -> Nhãn T+1)"]
-        G4["Ma Trận Tương Tác Ngầm Suy Giảm Theo Thời Gian"]
+    subgraph Gold["4. Tầng Gold & Feature Store Chống Rò Rỉ"]
+        G1["25+ Bảng Gold Parquet (KPI, Cohort, COVID-19, Độ Co Giãn Giá)"]
+        G2["Đặc Trưng Cấp User (7d/30d/90d) & Cấp Phiên (<= first_cart_ts)"]
+        G3["Panel Chuỗi Thời Gian Ngày × 13 Ngành Hàng (213 Ngày)"]
     end
 
-    subgraph ML["5. Bộ 3 Mô Hình ML Cốt Lõi"]
-        M1["Phân Khúc Khách Hàng: RFM K-Means + Ma Trận Chuyển Dịch"]
-        M2["Dự Báo Mua Hàng: LightGBM + Hiệu Chỉnh Isotonic + SHAP + PSI Drift"]
-        M3["Hệ Thống Gợi Ý Lai: Item-Item BM25 + SVD / PySpark ALS + Cold-Start"]
+    subgraph ML["5. Hệ Sinh Thái 6 Mô Hình ML & Phân Tích"]
+        M1["RFM K-Means (9.26M Users) & Ma Trận Chuyển Dịch"]
+        M2["Purchase Propensity (GBT + LightGBM) & Two-Stage Expected LTV"]
+        M3["In-Session Cart Abandonment (109.4K Phiên OOT)"]
+        M4["Hệ Gợi Ý Lai (PySpark ALS + Item-Item BM25 + SVD)"]
+        M5["Cross-Sell Market Basket (5.44M Phiên Mua)"]
+        M6["Dự Báo Nhu Cầu & GMV Đa Ngành (LightGBM Quantile P10/P50/P90)"]
     end
 
     subgraph Serve["6. Trình Diễn & Kiểm Thử Tự Động"]
-        S1["Dashboard Tương Tác Streamlit (5 Trang)"]
-        S2["Bộ Kiểm Thử Pytest (11 Test + Chặn Rò Rỉ Thời Gian)"]
+        S1["Streamlit Lakehouse ML Studio (10 Trang)"]
+        S2["Pytest Suite (17/17 Test + Chốt Chặn Chống Rò Rỉ)"]
     end
 
-    Sources --> Bronze --> E1 & E2 --> DQ
-    DQ --> G1 & G2 & G3 & G4
-    G2 --> M1
-    G3 --> M2
-    G4 --> M3
-    G1 & M1 & M2 & M3 --> S1
-    ML --> S2
+    Sources --> E1 & E2 --> DQ
+    DQ --> ST --> AL
+    DQ --> G1 & G2 & G3
+    G1 & G2 --> M1 & M2 & M3 & M4 & M5
+    G3 --> M6
+    AL & G1 & M1 & M2 & M3 & M4 & M5 & M6 --> S1
+    ML & Speed --> S2
 ```
 
 ---
 
-## Phân Tích Kỹ Thuật: 5 Lỗi Nghiêm Trọng Đã Được Khắc Phục Từ Bản Cũ
-
-Dự án này được xây dựng lại hoàn toàn từ đầu sau khi kiểm toán phiên bản báo cáo môn học ban đầu. Quá trình rà soát mã nguồn và biểu đồ cũ đã chỉ ra **5 lỗi kinh điển trong Khoa học Dữ liệu thực tế** — toàn bộ nay đã được xử lý triệt để và bảo vệ bằng kiểm thử tự động `pytest`:
+## Phân Tích Kỹ Thuật: 5 Lỗi Nghiêm Trọng Đã Khắc Phục Từ Báo Cáo Cũ
 
 | # | Lỗi Ở Phiên Bản Cũ | Hậu Quả Thực Tế | Giải Pháp Chuẩn Hóa Trong Dự Án Mới |
 | :-: | :--- | :--- | :--- |
-| **1** | **Lệch phạm vi dữ liệu & số liệu** | Báo cáo ghi 42.3M dòng / 7 tháng (giá TB `\$48.75`), nhưng code thực tế chỉ `.limit(10_000_000)` (~8 ngày đầu T10/2019). | Xử lý phân vùng đủ **7 tháng (`year_month=YYYY-MM`)**; mọi số liệu KPI và báo cáo được trích xuất tự động từ `gold/dq_summary.parquet`. |
-| **2** | **Cắt ngọn giá toàn cục bằng IQR** | Áp dụng `Q3 + 1.5*IQR = \$803.28` chung cho cả cửa hàng đa danh mục, làm méo **789,726 bản ghi** hàng điện tử cao cấp. | **Bỏ hoàn toàn cắt ngọn giá toàn cục**; chỉ sửa lỗi `price <= 0` bằng median cùng `product_id → cat_l2` kèm cờ `is_price_imputed`. |
-| **3** | **Đếm gấp đôi Thứ 3 & lọc nhiễu mù** | Lát cắt 01/10–08/10 có **2 ngày Thứ 3**, cộng tổng thô làm Thứ 3 cao gấp đôi; K-Means Z-score xóa 11.93% dữ liệu (dễ mất khách VIP). | Chuẩn hóa `AVG(daily_events)` theo **số ngày lịch thực tế** cho từng `(thứ, giờ)`; gắn cờ bot minh bạch `is_bot_user` dựa trên quy tắc tốc độ truy cập. |
-| **4** | **Phân cụm sai đơn vị (Event-Level)** | Chạy K-Means trên **8.8 triệu dòng sự kiện** rồi gắn nhãn nhầm là `total_users` (trong khi số user thật chỉ là 1.04 triệu). | Bắt buộc **1 dòng = 1 `user_id` duy nhất** cho mỗi ảnh chụp RFM 90 ngày (kiểm chứng cứng trong `tests/test_segmentation.py`), bổ sung **Ma trận chuyển dịch phân khúc**. |
-| **5** | **Rò rỉ mục tiêu & rò rỉ thời gian (`R² = 0.982`)** | Dự đoán giá sản phẩm bằng feature `price_engagement_ratio` (chứa chính biến `price`!) và chia train/test ngẫu nhiên theo dòng. | Loại bỏ bài toán đoán giá lỗi; xây dựng **Dự báo khả năng mua hàng 30 ngày tới** với mốc cắt thời gian nghiêm ngặt (`max_feature_ts < cutoff_ts <= min_label_ts`, bảo vệ bởi `tests/test_leakage_invariants.py`) và bổ sung trọn vẹn **Hệ thống gợi ý lai**. |
+| **1** | **Lệch phạm vi dữ liệu & số liệu** | Báo cáo ghi 42.3M dòng / 7 tháng, nhưng code thực tế chỉ `.limit(10_000_000)` (~8 ngày đầu T10/2019). | Xử lý phân vùng đủ **7 tháng thực (`411.7M` dòng)**; mọi KPI trích xuất động từ `gold/dq_summary.parquet` & `gold/daily_kpis.parquet`. |
+| **2** | **Cắt ngọn giá toàn cục bằng IQR** | Áp dụng `Q3 + 1.5*IQR = \$803.28` chung toàn sàn, làm méo hàng triệu bản ghi điện tử cao cấp. | **Bỏ cắt ngọn giá toàn cục** (bảo toàn **`35.59 triệu`** sự kiện cao cấp `>\$803`); nội suy `price <= 0` đa tầng kèm cờ `is_price_imputed`. |
+| **3** | **Đếm gấp đôi Thứ 3 & lọc nhiễu mù** | Cộng tổng thô trên lát cắt có 2 ngày Thứ 3; xóa mù 11.93% dữ liệu bằng Z-score làm mất khách VIP. | Chuẩn hóa `AVG(daily_events)` theo **số ngày lịch thực tế** cho từng `(thứ, giờ)`; khử `640` bot toàn cục minh bạch bằng `BroadcastAntiJoin`. |
+| **4** | **Phân cụm sai đơn vị (Event-Level)** | Chạy K-Means trên dòng sự kiện rồi gắn nhãn nhầm là số lượng người dùng. | Bắt buộc **1 dòng = 1 `user_id` duy nhất** (`9,258,191` khách hàng trên cửa sổ 90 ngày, kiểm chứng bởi `tests/test_segmentation.py`). |
+| **5** | **Rò rỉ mục tiêu & thời gian (`R² = 0.982`)** | Dự đoán giá bằng biến chứa chính `price` và chia train/test ngẫu nhiên. | Thiết lập chốt chặn `assert_no_temporal_leakage()` & `assert_no_session_leakage()` nghiêm ngặt cho toàn bộ bài toán ML & Chuỗi thời gian. |
 
 ---
 
-## Kết Quả Kiểm Chứng Cục Bộ (Bộ Dữ Liệu Mô Phỏng 7 Tháng)
+## Kết Quả Thực Nghiệm Trên 7 Tháng Dữ Liệu Thực (`411,709,736` Dòng — Google Colab PySpark + LightGBM)
 
-Đã chạy xác minh đầu-cuối qua `uv run ecom smoke`, `uv run ruff check src tests app` (**0 lỗi**) và `uv run pytest -v` (**11/11 test đạt**):
+### 1. Quy Mô Tầng Silver & Kiểm Định Chất Lượng Dữ Liệu (`7/7` Tháng Đạt Chuẩn)
+- **Tổng dòng thô → Silver sạch**: `411,709,736` → **`410,325,299` dòng** (`408.35M` sự kiện người thật, `1.98M` sự kiện bot gắn cờ `0.5%`).
+- **Quy mô kinh doanh người thật**: **`6.70 triệu` đơn mua** | **`\$2.01 tỷ` tổng GMV** | `AOV = \$300` | `CVR = 1.75%` | **`385,082` sản phẩm** (`apple` dẫn đầu doanh thu `\$907.04M`, `samsung` dẫn đầu sản lượng `1.53M` đơn).
 
-### 1. Phân Khúc Khách Hàng Cấp Người Dùng (`2019-12 → 2020-02 → 2020-04`)
-- **Đơn vị phân tích**: Chuẩn 1 dòng / `user_id` không phải bot (`2,630` người dùng duy nhất tại mốc `2020-04`).
-- **Thuật toán**: Biến đổi `log1p` + `RobustScaler` + `MiniBatchKMeans` (`k=4`, Silhouette = `0.3251`, Davies-Bouldin = `1.2878`).
-- **Đầu ra**: Tự động đặt tên 4 nhóm kinh doanh (*Champions / VIP Buyers*, *High-Intent Shoppers*, *Active Window Shoppers*, *Casual / One-Time Browsers*) và tính **Ma trận chuyển dịch phân khúc (Migration Matrix)** qua các mốc thời gian.
+### 2. Speed Layer — PySpark Structured Streaming (`5-Min Window` + `10-Min Watermark`)
+Phát lại luồng `32,337,488` sự kiện thực (`\$124.39M` GMV, `2,304` cửa sổ 5 phút; đỉnh `41,365` sự kiện/5m & `\$530,011` GMV/5m) qua các giai đoạn biến động lớn nhất:
+- **Phát hiện `565` cảnh báo vận hành tự động**:
+  - `CRITICAL_CHECKOUT_OUTAGE` (**`452` cửa sổ**): Bắt chính xác **sự cố sập thanh toán có thật ngày `15/11/2019`** (`6,188,952` sự kiện truy cập nhưng **`0` đơn mua** ngay trước thềm Mega-Sale!).
+  - `FLASH_SALE_GMV_SURGE` (**`76` cửa sổ**, Z-score `>= 3σ`): Bắt đợt bùng nổ Mega-Sale ngày `16–17/11/2019` (`185,163` đơn, `\$57.77M` GMV/ngày).
+  - `BOT_TRAFFIC_BURST` (**`37` cửa sổ**): Phát hiện các đợt bot cào dữ liệu tốc độ cao theo thời gian thực.
 
-### 2. Dự Báo Khả Năng Mua Hàng 30 Ngày Tới (Kiểm Thử Ngoài Thời Gian `Tháng 04/2020`)
-- **Phân chia theo trục thời gian**: Huấn luyện (`T01 + T02/2020`) → Thẩm định (`T03/2020`, đầu dịch COVID-19) → Kiểm thử Out-of-Time (`T04/2020`, đỉnh giãn cách).
-- **Kiểm định chống rò rỉ**: Hàm `assert_no_temporal_leakage()` đạt 100% trên cả 4 cửa sổ thời gian.
+### 3. Phân Khúc Khách Hàng RFM K-Means (`9,258,191` Khách Hàng Duy Nhất — Cửa Sổ 90 Ngày)
+- Chọn `k = 4` (`Silhouette = 0.39754`, `Davies-Bouldin = 1.44285`):
+  - **`1_Champions_VIP`**: `333,891` users (**`3.61%`**) tạo ra **`\$619.02M` (`68.84%` tổng GMV)**, chi tiêu TB `\$1,853.94` (`5.94` đơn).
+  - **`2_Regular_Buyers`**: `773,175` users (`8.35%`) tạo ra `\$279.97M` (`31.13%` GMV).
+  - **`3_High_Intent_Browsers`**: `5,340,385` users (`57.68%`) & **`4_At_Risk_Dormant`**: `2,810,740` users (`30.36%`).
 
-| Mô Hình (Kiểm Thử OOT Tháng 04/2020) | PR-AUC | ROC-AUC | Brier Score | Lift Top 10% | % Người Mua Bắt Được (Top 10%) | % GMV Bắt Được (Top 10%) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Logistic Regression (Mô hình nền) | `0.7684` | `0.8936` | `0.1244` | `3.17x` | `31.7%` | `46.4%` |
-| LightGBM (Gốc) | `0.7911` | `0.9001` | `0.1114` | `3.34x` | `33.4%` | `53.1%` |
-| **LightGBM + Hiệu Chỉnh Isotonic** | **`0.7711`** | **`0.8985`** | **`0.1038`** | **`3.36x`** | **`33.6%`** | **`52.6%`** |
+### 4. Dự Báo Mua Hàng 30 Ngày Tới, Two-Stage Expected LTV & Bỏ Giỏ Hàng Trong Phiên (OOT `04/2020`)
 
-### 3. Hệ Thống Gợi Ý Sản Phẩm Lai (Đánh Giá Trên Đơn Mua Thật `Tháng 04/2020`)
+| Bài Toán & Mô Hình (Kiểm Định Out-of-Time Tháng 04/2020) | Quy Mô OOT Test | PR-AUC | ROC-AUC | Brier Score | Điểm Nhấn Kinh Doanh |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **Purchase Propensity** — Logistic Regression (Baseline) | `500,000` users | `0.1834` | `0.8063` | `0.0300` | Mô hình tuyến tính chuẩn đối chiếu |
+| **Purchase Propensity** — PySpark MLlib GBTClassifier | `500,000` users | `0.2058` | `0.8189` | — | Huấn luyện phân tán trên 3 cửa sổ 90 ngày |
+| **Purchase Propensity — Calibrated LightGBM** | **`500,000` users** | **`0.2059`** | **`0.8287`** | **`0.0296`** | **Lift Top-10% = `4.96x`** (bắt `49.6%` người mua; ROI mô phỏng `562%`) |
+| **Cart Abandonment** — Logistic Regression (Baseline) | `109,367` phiên | `0.6020` | `0.5409` | `0.2556` | Dự báo ngay tại thời điểm `first_cart_ts` |
+| **Cart Abandonment — Calibrated LightGBM** | **`109,367` phiên** | **`0.6495`** | **`0.5934`** | **`0.2447`** | Ngưỡng `0.60` đạt `Precision = 67.2%`, bảo vệ **`\$1.64M` GMV giỏ rủi ro** |
 
-| Chiến Lược Gợi Ý (Warm Users, Top-10) | Recall@10 | NDCG@10 | MAP@10 | HitRate@10 | Độ Phủ Danh Mục (Coverage@10) |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| Phổ Biến Toàn Sàn (Baseline 1) | `0.0635` | `0.0448` | `0.0249` | `0.1689` | `2.0%` |
-| Phổ Biến Theo Danh Mục (Baseline 2) | `0.0899` | `0.0553` | `0.0302` | `0.1971` | `14.0%` |
-| Implicit TruncatedSVD (Nhân Tố Ẩn) | `0.3812` | `0.2921` | `0.1966` | `0.6555` | `80.2%` |
-| Item-Item BM25 Cosine Co-occurrence | `0.5865` | `0.4084` | `0.2833` | `0.8056` | `100.0%` |
-| **Hệ Thống Lai (Item-Item BM25 + SVD + Cold-Start Router)** | **`0.5362`** | **`0.3817`** | **`0.2633`** | **`0.7641`** | **`99.8%`** |
+### 5. Hệ Gợi Ý Sản Phẩm & Phân Tích Giỏ Hàng Mua Kèm (`Cross-Sell Market Basket`)
+- **PySpark MLlib Implicit ALS** (`6,468,096` cặp tương tác log-decay, `593,085` users, `232,491` sản phẩm): `Warm Recall@10 = 0.0817` | `Warm HitRate@10 = 0.1032` (kết hợp bộ định tuyến Cold-Start & Item-Item BM25 cục bộ).
+- **Cross-Sell Market Basket** trên **`5,443,071` phiên mua hàng thật**: trích xuất **`500` cặp sản phẩm mua kèm** (cặp số 1 có `2,935` phiên mua chung, `Lift` cực đại `2,861.5x`) và **`100` cặp ngành hàng `cat_l2`**.
 
-*(Các chỉ số quy mô đầy đủ 411 triệu dòng của PySpark MLlib Implicit ALS & GBT được sinh trực tiếp khi chạy bộ Notebook Colab bên dưới.)*
+### 6. Dự Báo Chuỗi Thời Gian Nhu Cầu & GMV Đa Ngành Hàng (`LightGBM Quantile P10 / P50 / P90`)
+Huấn luyện đồng thời trên **`14` chuỗi thời gian** (`ALL_STORE` + `13` ngành hàng `cat_l1` sạch × `213` ngày = `2,982` quan sát), kiểm định OOT trên `30` ngày tháng `04/2020` (`420` điểm dự báo) và phóng chiếu 14 ngày đầu tháng `05/2020`:
+
+| Chỉ Tiêu Dự Báo (14 Chuỗi × 30 Ngày OOT T04/2020) | LightGBM Quantile (P50) WAPE | Seasonal Naive (t-7) WAPE | Mức Giảm Sai Số WAPE | WAPE Toàn Sàn (`ALL_STORE`) |
+| :--- | :---: | :---: | :---: | :---: |
+| **Số Đơn Mua Hàng Theo Ngày (`purchases`)** | **`20.05%`** | `30.20%` | **`-10.15` điểm %** (giảm `33.6%` lỗi) | **`19.96%`** |
+| **Doanh Thu Theo Ngày (`gmv`)** | **`24.84%`** | `28.13%` | **`-3.29` điểm %** | **`25.74%`** |
 
 ---
 
-## Hướng Dẫn Chạy Nhanh (Cục Bộ + Google Colab)
+## Hệ Thống Streamlit Dashboard 10 Trang (`app/dashboard.py`)
 
-### Cách 1 — Chạy Cục Bộ Trên Laptop 8 GB RAM (Windows / Linux / macOS)
+1. **Tổng Quan & Dịch Chuyển COVID-19**: KPI toàn sàn (`\$2.01B` GMV), xu hướng ngày, dịch chuyển 13 ngành hàng COVID-19, Heatmap Giờ × Thứ chuẩn hóa, Ma trận Cohort Retention.
+2. **Kiểm Định Dữ Liệu & Khắc Phục Rò Rỉ**: Bảng kiểm toán DQ 7 tháng và phân tích đối chứng 5 lỗi kỹ thuật bản cũ.
+3. **Phân Khúc Khách Hàng & Chuyển Dịch**: Biểu đồ Pareto `9.26M` users, chọn số cụm Silhouette vs. Davies-Bouldin, hồ sơ cụm & Migration Matrix.
+4. **Dự Báo Mua Hàng & Giám Sát Drift**: Đánh giá OOT `04/2020`, SHAP Top 12, đường cong hiệu chỉnh xác suất, mô phỏng ROI (`P(mua)` vs `Two-Stage Expected LTV`) và kiểm toán PSI Drift (`Max PSI = 1.109`).
+5. **Demo Hệ Thống Gợi Ý Sản Phẩm**: Tab **PySpark ALS 7 Tháng Thực**, kiểm tra khách hàng Warm và mô phỏng giỏ hàng Cold-Start trực tiếp.
+6. **Độ Co Giãn Giá & Chiến Lược Thương Hiệu**: Ma trận hiệu suất thương hiệu, phễu chuyển đổi qua 5 phân khúc giá trên `385,082` sản phẩm và danh sách cơ hội Flash Sale.
+7. **Dự Báo Bỏ Giỏ Hàng Trong Phiên**: Yếu tố SHAP gây bỏ giỏ và thanh trượt đánh đổi ngưỡng kích hoạt popup voucher giữ chân (`109,367` phiên OOT).
+8. **Combo Mua Kèm (`Cross-Sell Market Basket`)**: Top cặp ngành hàng `cat_l2` và công cụ tra cứu *Khách mua A → Gợi ý mua kèm B* từ `5.44M` phiên mua.
+9. **Speed Layer Streaming & Cảnh Báo Thời Gian Thực**: Trình tua lại (Micro-Batch Replay) 2,304 cửa sổ 5 phút, biểu đồ luồng kép Traffic/GMV và nhật ký 565 cảnh báo sự cố.
+10. **Dự Báo Chuỗi Thời Gian Nhu Cầu & GMV (`P10–P90`)**: Biểu đồ quạt phân vị khoảng tin cậy 80% (`[P10, P90]`), dự báo 14 ngày tới, tính đệm tồn kho an toàn (`P90 − P50`) và bảng xếp hạng WAPE theo ngành hàng.
+
+---
+
+## Hướng Dẫn Chạy Nhanh (Cục Bộ & Google Colab)
+
+### 1. Chạy Cục Bộ Trên Laptop 8 GB RAM
 
 ```powershell
-# 1. Cài đặt môi trường Python 3.12 bằng uv
+# Cài đặt môi trường Python 3.12 bằng uv
 uv sync --python 3.12 --extra dev
 
-# 2. Chạy kiểm tra chất lượng mã nguồn & bộ 11 test tự động (gồm test chống rò rỉ)
-uv run ruff check src tests app
+# Kiểm tra mã nguồn & chạy trọn bộ 17 bài test tự động (gồm các chốt chặn chống rò rỉ)
+uv run ruff check --target-version py311 src tests app
 uv run pytest -v
 
-# 3. Chạy trọn luồng smoke test 7 tháng (Bronze -> Silver -> Gold -> 3 Mô Hình ML)
-uv run ecom smoke
+# Các lệnh CLI huấn luyện & phân tích mở rộng
+uv run ecom smoke                              # Chạy smoke test đầu-cuối trên dữ liệu mô phỏng
+uv run ecom build-cross-sell                   # Tính bảng Cross-Sell Market Basket (Sản phẩm & cat_l2)
+uv run ecom train-cart-abandonment             # Huấn luyện dự báo bỏ giỏ hàng trong phiên
+uv run ecom run-streaming                      # Chạy Speed Layer Micro-Batch Streaming & phát hiện sự cố
+uv run ecom train-forecasting                  # Huấn luyện dự báo chuỗi thời gian Quantile P10/P50/P90
 
-# 4. Mở Dashboard tương tác Streamlit (5 trang)
+# Khởi chạy Streamlit Lakehouse ML Studio (10 trang)
 uv run streamlit run app/dashboard.py
 ```
 
-Hoặc dùng nhanh script PowerShell dựng sẵn: `.\run.ps1 setup`, `.\run.ps1 smoke`, `.\run.ps1 test`, `.\run.ps1 dashboard`.
+### 2. Chạy Quy Mô Đầy Đủ 411.7 Triệu Dòng Trên Google Colab (`notebooks/pyspark/`)
 
-Để tải và xử lý trực tiếp các file dữ liệu thật từ mirror REES46 (lưu ngoài Git tại `DATA_ROOT=D:/ecommerce_lakehouse_data`):
-
-```powershell
-uv run ecom download --months 2019-10          # Tải riêng 1 tháng (1.62 GB .csv.gz)
-uv run ecom download --months all              # Tải đủ 7 tháng (16.46 GB .csv.gz)
-uv run ecom build-silver --months all          # ETL DuckDB Out-of-Core -> ZSTD Parquet + DQ
-uv run ecom build-gold                         # Tổng hợp 8 bảng Gold Analytics Marts
-uv run ecom train-all --rebuild-features       # Huấn luyện trọn bộ 3 hệ thống ML
-```
-
-### Cách 2 — Chạy Quy Mô Đầy Đủ 411 Triệu Dòng Trên Google Colab (PySpark 3.5)
-
-Bộ 4 notebook PySpark trong `notebooks/pyspark/` đã được kiểm định cú pháp tự động và hỗ trợ 3 chế độ (`SAMPLE_DRIVE`, `SINGLE_MONTH`, `FULL_7M_STREAMING`):
-- `notebooks/pyspark/00_colab_end_to_end_runner.ipynb` — **Notebook Chạy Tổng Hợp 1-Click** (tự tải streaming từng tháng `.csv.gz` từ REES46 với băng thông 100–300 MB/s, xóa file thô tạm sau khi chuyển sang ZSTD Parquet, lưu bảng Gold & kết quả ML về Google Drive).
-- `notebooks/pyspark/01_pyspark_bronze_to_silver.ipynb` — ETL PySpark Bronze → Silver & Kiểm định chất lượng dữ liệu.
-- `notebooks/pyspark/02_pyspark_gold_and_rfm.ipynb` — Spark SQL Gold Marts & Phân khúc người dùng PySpark MLlib K-Means.
-- `notebooks/pyspark/03_pyspark_als_and_gbt.ipynb` — Hệ thống gợi ý PySpark MLlib Implicit ALS & Dự báo mua hàng Temporal GBT.
-
-Sau khi chạy xong trên Colab, chỉ cần đồng bộ thư mục `MyDrive/ecommerce_lakehouse_colab/gold/` và `artifacts/` về `DATA_ROOT` cục bộ để trình diễn toàn bộ số liệu thực 411 triệu dòng ngay trên **Streamlit Dashboard**.
+- `00_colab_end_to_end_runner.ipynb`: **Notebook 1-Click Master** chạy trọn luồng từ tải streaming REES46 → Silver ZSTD Parquet → Gold Marts → RFM K-Means → ALS & GBT/LightGBM → Cross-Sell & Cart Abandonment → PySpark Structured Streaming & Quantile Forecasting.
+- `01_pyspark_bronze_to_silver.ipynb`: ETL Bronze → Silver (`pigz` + `BroadcastHashJoin`) & cổng DQ.
+- `02_pyspark_gold_and_rfm.ipynb`: Spark SQL Gold Marts, RFM K-Means trực giao & Segment Migration.
+- `03_pyspark_als_and_gbt.ipynb`: Implicit ALS, Purchase Propensity + Expected LTV, Cross-Sell, Cart Abandonment, Structured Streaming & Quantile Forecasting.
 
 ---
 
-## Cấu Trúc Thư Mục Dự Án
+## Cấu Trúc Mã Nguồn
 
 ```text
 ecommerce-behavior-lakehouse/
-├── configs/pipeline.yaml               # Danh mục 7 tháng, giới hạn RAM DuckDB, quy tắc bot, mốc thời gian
+├── configs/pipeline.yaml               # Cấu hình 7 tháng, giới hạn RAM DuckDB, ngưỡng DQ & cửa sổ thời gian
 ├── src/ecom_lakehouse/
-│   ├── config.py                       # Cấu hình Pydantic & khởi tạo kết nối DuckDB giới hạn bộ nhớ
-│   ├── ingestion/
-│   │   ├── download.py                 # Bộ tải streaming hỗ trợ resume từ REES46 + bộ sinh dữ liệu mô phỏng 7 tháng
-│   │   └── bronze_to_silver.py         # ETL out-of-core DuckDB Bronze -> Silver ZSTD Parquet theo tháng
-│   ├── quality/validator.py            # Cổng kiểm định dữ liệu tự động từng tháng -> JSON & Parquet
-│   ├── analytics/gold_marts.py         # 8 bảng Gold (KPI ngày, giờ/thứ chuẩn hóa, Cohort, dịch chuyển COVID-19)
-│   ├── features/                       # Bộ tạo đặc trưng chuẩn thời gian (RFM, Purchase Propensity, Recommender)
-│   ├── models/                         # Phân khúc RFM, Dự báo mua hàng, Gợi ý sản phẩm lai, Hàm đánh giá & PSI
-│   ├── colab_sync.py                   # Trình sinh & kiểm định 5 notebook + đóng gói bundle đẩy lên Colab
+│   ├── config.py                       # Quản lý cấu hình & đường dẫn Lakehouse
+│   ├── ingestion/                      # Tải streaming REES46, sinh dữ liệu mô phỏng & ETL Bronze -> Silver
+│   ├── quality/validator.py            # Cổng kiểm định chất lượng dữ liệu tự động
+│   ├── analytics/
+│   │   ├── gold_marts.py               # Tổng hợp các bảng Gold Analytics Marts cốt lõi
+│   │   └── cross_sell.py               # Phân tích giỏ hàng mua kèm (Sản phẩm & cat_l2 Co-occurrence + Lift)
+│   ├── streaming/
+│   │   └── speed_layer.py              # Speed Layer 5-min Window & bộ phát hiện sự cố sập thanh toán / Flash-Sale / Bot
+│   ├── features/                       # Đặc trưng chuẩn thời gian (RFM, Purchase, Recommender, Session Abandonment)
+│   ├── models/                         # RFM K-Means, Purchase + Expected LTV, Hybrid RecSys, Cart Abandonment, Quantile Forecasting
+│   ├── colab_sync.py                   # Trình sinh & kiểm định tự động 4 notebook PySpark Colab + 1 notebook EDA
 │   └── cli.py                          # Giao diện dòng lệnh Typer (`ecom`)
-├── notebooks/
-│   ├── pyspark/                        # 4 notebook PySpark chuẩn cho Google Colab / Kaggle
-│   └── local_eda/                      # Notebook phân tích EDA cục bộ trên bảng Gold Parquet
-├── app/dashboard.py                    # Ứng dụng Dashboard Portfolio Streamlit 5 trang
-├── tests/                              # 11 bài kiểm thử tự động pytest (DQ, chống rò rỉ, mô hình, notebook)
-├── pyproject.toml                      # Khai báo gói phụ thuộc và cấu hình ruff/pytest
-└── run.ps1                             # Script PowerShell chạy nhanh trên Windows
+├── notebooks/                          # 4 notebook PySpark Colab + 1 notebook Local EDA
+├── app/dashboard.py                    # Ứng dụng Streamlit Lakehouse ML Studio (10 trang tiếng Việt)
+├── tests/                              # 17 bài kiểm thử pytest (DQ, chống rò rỉ user/session/time-series, streaming, notebook)
+└── pyproject.toml                      # Cấu hình phụ thuộc, ruff & pytest
 ```

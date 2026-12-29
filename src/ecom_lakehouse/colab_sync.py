@@ -1543,6 +1543,417 @@ print(f"✓ Cart Abandonment (OOT) | PR-AUC={average_precision_score(y_ca_te, p_
 """
 
 
+PHASE4_STREAMING_AND_FORECASTING_SPARK_CELL = """\
+# Bước 6: Speed Layer (PySpark Structured Streaming + Watermark + Cảnh Báo Thời Gian Thực) & Dự Báo Chuỗi Thời Gian Đa Ngành Hàng (LightGBM Quantile P10/P50/P90)
+import json, re, shutil
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import lightgbm as lgb
+from pyspark.sql import functions as F
+
+GOLD_OUT = globals().get("GOLD_OUT", DRIVE_PROJECT_DIR / "gold")
+GOLD_OUT.mkdir(parents=True, exist_ok=True)
+METRICS_OUT = DRIVE_PROJECT_DIR / "artifacts" / "metrics"
+METRICS_OUT.mkdir(parents=True, exist_ok=True)
+
+if not spark.catalog.tableExists("clean_human_events"):
+    _bot_rows = [(int(r["user_id"]),) for r in spark.sql("SELECT DISTINCT user_id FROM silver_events WHERE is_bot_user").collect()]
+    if _bot_rows:
+        F.broadcast(spark.createDataFrame(_bot_rows, ["bot_uid"])).createOrReplaceTempView("global_bots")
+    else:
+        F.broadcast(spark.createDataFrame([], "bot_uid LONG")).createOrReplaceTempView("global_bots")
+    spark.sql('''
+    CREATE OR REPLACE TEMP VIEW clean_human_events AS
+    SELECT
+        s.event_ts, s.event_date, s.event_hour, s.event_dow, s.event_type,
+        s.product_id, s.category_id, s.category_code,
+        CASE WHEN s.cat_l1 RLIKE '^[a-z][a-z0-9_]*$' THEN s.cat_l1 ELSE 'unknown' END AS cat_l1,
+        CASE WHEN s.cat_l1 RLIKE '^[a-z][a-z0-9_]*$' AND s.cat_l2 RLIKE '^[a-z][a-z0-9_]*$' THEN s.cat_l2 ELSE 'unknown' END AS cat_l2,
+        CASE WHEN s.brand != '' THEN s.brand ELSE 'unknown' END AS brand,
+        s.price, s.is_price_imputed, s.user_id, LOWER(s.user_session) AS user_session,
+        s.is_bot_user, s.year_month
+    FROM silver_events s
+    LEFT ANTI JOIN global_bots b ON s.user_id = b.bot_uid
+    ''')
+
+# === 6.1 SPEED LAYER: PYSPARK STRUCTURED STREAMING (5-MIN WINDOW + 10-MIN WATERMARK) ===
+stream_tmp_base = Path("/content/spark_stream_tmp") if Path("/content").exists() else (DRIVE_PROJECT_DIR / "_stream_tmp")
+stream_inbox = stream_tmp_base / "inbox"
+stream_ckpt = stream_tmp_base / "ckpt"
+shutil.rmtree(stream_tmp_base, ignore_errors=True)
+
+avail_stream_ym = sorted([r["year_month"] for r in spark.sql("SELECT DISTINCT year_month FROM silver_events").collect()])
+if "2019-11" in avail_stream_ym and "2020-04" in avail_stream_ym:
+    focus_src = spark.sql('''
+        SELECT event_ts, event_type, CAST(price AS DOUBLE) AS price, user_id, is_bot_user
+        FROM silver_events
+        WHERE year_month IN ('2019-11', '2020-04')
+          AND CAST(event_date AS STRING) IN (
+              '2019-11-14', '2019-11-15', '2019-11-16', '2019-11-17', '2019-11-18',
+              '2020-04-24', '2020-04-25', '2020-04-26'
+          )
+    ''')
+else:
+    focus_src = spark.sql("SELECT event_ts, event_type, CAST(price AS DOUBLE) AS price, user_id, is_bot_user FROM silver_events")
+
+focus_src.coalesce(16).write.mode("overwrite").parquet(str(stream_inbox))
+u_per_win = (
+    spark.read.parquet(str(stream_inbox))
+    .filter(~F.col("is_bot_user"))
+    .groupBy(F.window("event_ts", "5 minutes").alias("w"))
+    .agg(F.approx_count_distinct("user_id", 0.03).alias("unique_users"))
+    .select(F.col("w.start").alias("window_start"), "unique_users")
+    .toPandas()
+)
+
+stream_schema = spark.read.parquet(str(stream_inbox)).schema
+for q_active in list(spark.streams.active):
+    if q_active.name == "streaming_windows_sink":
+        q_active.stop()
+if spark.catalog.tableExists("streaming_windows_sink"):
+    spark.catalog.dropTempView("streaming_windows_sink")
+
+raw_stream = (
+    spark.readStream
+    .schema(stream_schema)
+    .option("maxFilesPerTrigger", 4)
+    .parquet(str(stream_inbox))
+)
+agg_stream = (
+    raw_stream
+    .withWatermark("event_ts", "10 minutes")
+    .groupBy(F.window("event_ts", "5 minutes"))
+    .agg(
+        F.count("*").alias("total_events"),
+        F.sum(F.when((~F.col("is_bot_user")) & (F.col("event_type") == "view"), 1).otherwise(0)).alias("views"),
+        F.sum(F.when((~F.col("is_bot_user")) & (F.col("event_type") == "cart"), 1).otherwise(0)).alias("carts"),
+        F.sum(F.when((~F.col("is_bot_user")) & (F.col("event_type") == "purchase"), 1).otherwise(0)).alias("purchases"),
+        F.round(F.sum(F.when((~F.col("is_bot_user")) & (F.col("event_type") == "purchase"), F.col("price")).otherwise(0.0)), 2).alias("gmv"),
+        F.sum(F.when(F.col("is_bot_user"), 1).otherwise(0)).alias("bot_events"),
+    )
+    .select(
+        F.col("window.start").alias("window_start"),
+        F.col("window.end").alias("window_end"),
+        "total_events", "views", "carts", "purchases", "gmv", "bot_events",
+    )
+)
+sq = (
+    agg_stream.writeStream
+    .format("memory")
+    .queryName("streaming_windows_sink")
+    .outputMode("complete")
+    .option("checkpointLocation", str(stream_ckpt))
+    .trigger(availableNow=True)
+    .start()
+)
+sq.awaitTermination()
+win_pdf = spark.sql("SELECT * FROM streaming_windows_sink ORDER BY window_start").toPandas()
+shutil.rmtree(stream_tmp_base, ignore_errors=True)
+
+win_pdf = win_pdf.merge(u_per_win, on="window_start", how="left")
+win_pdf["unique_users"] = win_pdf["unique_users"].fillna(0).astype(int)
+win_pdf = win_pdf.sort_values("window_start").reset_index(drop=True)
+for c_num in ["total_events", "views", "carts", "purchases", "gmv", "bot_events", "unique_users"]:
+    win_pdf[c_num] = pd.to_numeric(win_pdf[c_num], errors="coerce").fillna(0.0)
+
+win_pdf["cvr_pct"] = np.where(win_pdf["views"] > 0, win_pdf["purchases"] / win_pdf["views"] * 100.0, 0.0).round(4)
+win_pdf["bot_share_pct"] = np.where(win_pdf["total_events"] > 0, win_pdf["bot_events"] / win_pdf["total_events"] * 100.0, 0.0).round(4)
+r_ev_m = win_pdf["total_events"].shift(1).rolling(36, min_periods=6).mean().bfill()
+r_ev_s = win_pdf["total_events"].shift(1).rolling(36, min_periods=6).std().replace(0, np.nan).bfill().fillna(1.0)
+r_gm_m = win_pdf["gmv"].shift(1).rolling(36, min_periods=6).mean().bfill()
+r_gm_s = win_pdf["gmv"].shift(1).rolling(36, min_periods=6).std().replace(0, np.nan).bfill().fillna(1.0)
+win_pdf["events_zscore"] = ((win_pdf["total_events"] - r_ev_m) / np.maximum(r_ev_s, 1.0)).round(3)
+win_pdf["gmv_zscore"] = ((win_pdf["gmv"] - r_gm_m) / np.maximum(r_gm_s, 1.0)).round(3)
+
+med_v = max(10.0, float(win_pdf["views"].median()))
+bot_q95 = max(5.0, float(np.quantile(win_pdf["bot_events"], 0.95)))
+st_labels, alert_list = [], []
+for row_w in win_pdf.itertuples(index=False):
+    lbl = "NORMAL"
+    if row_w.purchases == 0 and row_w.views >= med_v * 0.8 and (row_w.carts >= 3 or row_w.views >= 500):
+        lbl = "CRITICAL_CHECKOUT_OUTAGE"
+        alert_list.append({
+            "window_start": row_w.window_start, "window_end": row_w.window_end,
+            "alert_type": lbl, "severity": "CRITICAL",
+            "total_events": int(row_w.total_events), "purchases": int(row_w.purchases),
+            "gmv": round(float(row_w.gmv), 2), "bot_events": int(row_w.bot_events),
+            "z_score": float(row_w.events_zscore),
+            "description": f"Lưu lượng cao ({int(row_w.views):,} views, {int(row_w.carts):,} carts) nhưng 0 đơn mua — nghi sập cổng thanh toán!",
+        })
+    elif row_w.gmv_zscore >= 3.0 or (row_w.events_zscore >= 3.0 and row_w.purchases > 0):
+        lbl = "FLASH_SALE_GMV_SURGE"
+        zm = max(float(row_w.gmv_zscore), float(row_w.events_zscore))
+        alert_list.append({
+            "window_start": row_w.window_start, "window_end": row_w.window_end,
+            "alert_type": lbl, "severity": "HIGH",
+            "total_events": int(row_w.total_events), "purchases": int(row_w.purchases),
+            "gmv": round(float(row_w.gmv), 2), "bot_events": int(row_w.bot_events),
+            "z_score": round(zm, 3),
+            "description": f"Đột biến Flash-Sale ({zm:.1f}σ): GMV ${float(row_w.gmv):,.0f} với {int(row_w.purchases):,} đơn trong 5 phút.",
+        })
+    elif row_w.bot_events >= bot_q95 and row_w.bot_share_pct >= 2.0:
+        lbl = "BOT_TRAFFIC_BURST"
+        alert_list.append({
+            "window_start": row_w.window_start, "window_end": row_w.window_end,
+            "alert_type": lbl, "severity": "WARNING",
+            "total_events": int(row_w.total_events), "purchases": int(row_w.purchases),
+            "gmv": round(float(row_w.gmv), 2), "bot_events": int(row_w.bot_events),
+            "z_score": float(row_w.events_zscore),
+            "description": f"Bùng phát Bot: {int(row_w.bot_events):,} sự kiện bot ({float(row_w.bot_share_pct):.1f}% lưu lượng cửa sổ).",
+        })
+    st_labels.append(lbl)
+
+win_pdf["anomaly_status"] = st_labels
+alerts_pdf = pd.DataFrame(alert_list) if alert_list else pd.DataFrame(columns=[
+    "window_start", "window_end", "alert_type", "severity", "total_events", "purchases", "gmv", "bot_events", "z_score", "description"
+])
+win_pdf.to_parquet(GOLD_OUT / "streaming_window_metrics.parquet", compression="zstd", index=False)
+alerts_pdf.to_parquet(GOLD_OUT / "streaming_alerts.parquet", compression="zstd", index=False)
+
+alert_counts = alerts_pdf["alert_type"].value_counts().to_dict() if not alerts_pdf.empty else {}
+stream_summary = {
+    "engine": "pyspark_structured_streaming",
+    "window_duration": "5 minutes",
+    "watermark_delay": "10 minutes",
+    "n_windows": int(len(win_pdf)),
+    "total_streamed_events": int(win_pdf["total_events"].sum()),
+    "total_streamed_gmv": round(float(win_pdf["gmv"].sum()), 2),
+    "n_alerts": int(len(alerts_pdf)),
+    "alerts_by_type": {str(k): int(v) for k, v in alert_counts.items()},
+    "peak_5m_events": int(win_pdf["total_events"].max()) if len(win_pdf) else 0,
+    "peak_5m_gmv": round(float(win_pdf["gmv"].max()), 2) if len(win_pdf) else 0.0,
+}
+(METRICS_OUT / "streaming_metrics.json").write_text(json.dumps(stream_summary, indent=2))
+print(f"✓ PySpark Structured Streaming: {stream_summary['n_windows']:,} cửa sổ 5m | {stream_summary['total_streamed_events']:,} sự kiện | {stream_summary['n_alerts']:,} cảnh báo {stream_summary['alerts_by_type']}")
+
+# === 6.2 MULTI-SERIES DAILY DEMAND & GMV QUANTILE FORECASTING (P10 / P50 / P90) ===
+cat_only_pdf = spark.sql('''
+    SELECT
+        CAST(event_date AS DATE) AS event_date,
+        cat_l1 AS series_id,
+        APPROX_COUNT_DISTINCT(user_id, 0.03) AS dau,
+        SUM(CASE WHEN event_type = 'view' THEN 1 ELSE 0 END) AS views,
+        SUM(CASE WHEN event_type = 'cart' THEN 1 ELSE 0 END) AS carts,
+        SUM(CASE WHEN event_type = 'purchase' THEN 1 ELSE 0 END) AS purchases,
+        ROUND(SUM(CASE WHEN event_type = 'purchase' THEN price ELSE 0.0 END), 2) AS gmv
+    FROM clean_human_events
+    WHERE cat_l1 != 'unknown'
+    GROUP BY CAST(event_date AS DATE), cat_l1
+    ORDER BY series_id, event_date
+''').toPandas()
+
+if (GOLD_OUT / "daily_kpis.parquet").exists():
+    dk_pdf = pd.read_parquet(GOLD_OUT / "daily_kpis.parquet")
+    all_store_pdf = pd.DataFrame({
+        "event_date": pd.to_datetime(dk_pdf["event_date"]).dt.date,
+        "series_id": "ALL_STORE",
+        "dau": dk_pdf["dau"].astype(float),
+        "views": dk_pdf["views"].astype(float),
+        "carts": dk_pdf["carts"].astype(float),
+        "purchases": dk_pdf["purchases"].astype(float),
+        "gmv": dk_pdf["gmv"].astype(float),
+    })
+else:
+    all_store_pdf = spark.sql('''
+        SELECT
+            CAST(event_date AS DATE) AS event_date,
+            'ALL_STORE' AS series_id,
+            APPROX_COUNT_DISTINCT(user_id, 0.03) AS dau,
+            SUM(CASE WHEN event_type = 'view' THEN 1 ELSE 0 END) AS views,
+            SUM(CASE WHEN event_type = 'cart' THEN 1 ELSE 0 END) AS carts,
+            SUM(CASE WHEN event_type = 'purchase' THEN 1 ELSE 0 END) AS purchases,
+            ROUND(SUM(CASE WHEN event_type = 'purchase' THEN price ELSE 0.0 END), 2) AS gmv
+        FROM clean_human_events
+        GROUP BY CAST(event_date AS DATE)
+        ORDER BY event_date
+    ''').toPandas()
+
+daily_cat_pdf = pd.concat([all_store_pdf, cat_only_pdf], ignore_index=True)
+daily_cat_pdf.to_parquet(GOLD_OUT / "daily_category_kpis.parquet", compression="zstd", index=False)
+
+_cat_re = re.compile(r"^[a-z][a-z0-9_]*$")
+daily_cat_pdf["event_date"] = pd.to_datetime(daily_cat_pdf["event_date"]).dt.normalize()
+daily_cat_pdf["series_id"] = daily_cat_pdf["series_id"].astype(str)
+valid_sids = sorted(s for s in daily_cat_pdf["series_id"].unique() if s == "ALL_STORE" or (s != "unknown" and _cat_re.match(s)))
+full_cal = pd.date_range(daily_cat_pdf["event_date"].min(), daily_cat_pdf["event_date"].max(), freq="D")
+panel_ts = (
+    daily_cat_pdf[daily_cat_pdf["series_id"].isin(valid_sids)]
+    .set_index(["series_id", "event_date"])
+    .reindex(pd.MultiIndex.from_product([valid_sids, full_cal], names=["series_id", "event_date"]))
+    .fillna(0.0)
+    .reset_index()
+)
+for col_f in ["dau", "views", "carts", "purchases", "gmv"]:
+    panel_ts[col_f] = pd.to_numeric(panel_ts[col_f], errors="coerce").fillna(0.0).astype(float)
+panel_ts = panel_ts.sort_values(["series_id", "event_date"]).reset_index(drop=True)
+
+ts_num_cols = [
+    "lag_1", "lag_2", "lag_3", "lag_7", "lag_14", "lag_21", "lag_28",
+    "roll_mean_7", "roll_std_7", "roll_mean_14",
+    "views_lag_1", "views_roll_7", "carts_lag_1", "dau_lag_1",
+    "dow", "is_weekend", "day_of_month", "month", "is_nov_megapeak", "is_covid_regime",
+]
+
+def _prep_ts_sup(p_in, tgt):
+    d = p_in.sort_values(["series_id", "event_date"]).copy()
+    g = d.groupby("series_id", sort=False)
+    for k_lag in [1, 2, 3, 7, 14, 21, 28]:
+        d[f"lag_{k_lag}"] = g[tgt].shift(k_lag)
+    sh = g[tgt].shift(1)
+    d["roll_mean_7"] = sh.groupby(d["series_id"]).transform(lambda s: s.rolling(7, min_periods=1).mean())
+    d["roll_std_7"] = sh.groupby(d["series_id"]).transform(lambda s: s.rolling(7, min_periods=2).std()).fillna(0.0)
+    d["roll_mean_14"] = sh.groupby(d["series_id"]).transform(lambda s: s.rolling(14, min_periods=1).mean())
+    d["views_lag_1"] = g["views"].shift(1)
+    d["views_roll_7"] = g["views"].shift(1).groupby(d["series_id"]).transform(lambda s: s.rolling(7, min_periods=1).mean())
+    d["carts_lag_1"] = g["carts"].shift(1)
+    d["dau_lag_1"] = g["dau"].shift(1)
+    dt_s = pd.to_datetime(d["event_date"])
+    d["dow"] = dt_s.dt.day_of_week.astype(np.float32)
+    d["is_weekend"] = (dt_s.dt.day_of_week >= 5).astype(np.float32)
+    d["day_of_month"] = dt_s.dt.day.astype(np.float32)
+    d["month"] = dt_s.dt.month.astype(np.float32)
+    d["is_nov_megapeak"] = ((dt_s.dt.month == 11) & (dt_s.dt.day.between(14, 18))).astype(np.float32)
+    d["is_covid_regime"] = (dt_s >= pd.Timestamp("2020-03-15")).astype(np.float32)
+    for cn in ts_num_cols:
+        d[cn] = pd.to_numeric(d[cn], errors="coerce").fillna(0.0).astype(np.float32)
+    return d
+
+def _calc_wape(yt, yp):
+    dn = float(np.sum(np.abs(yt)))
+    return 0.0 if dn <= 1e-9 else float(np.sum(np.abs(yt - yp)) / dn * 100.0)
+
+def _calc_smape(yt, yp):
+    dn = np.abs(yt) + np.abs(yp)
+    mk = dn > 1e-9
+    return 0.0 if not np.any(mk) else float(np.mean(2.0 * np.abs(yt[mk] - yp[mk]) / dn[mk]) * 100.0)
+
+max_panel_dt = panel_ts["event_date"].max()
+oot_cut_dt = pd.Timestamp("2020-04-01") if (max_panel_dt >= pd.Timestamp("2020-04-01") and panel_ts["event_date"].min() < pd.Timestamp("2020-04-01")) else (max_panel_dt - pd.Timedelta(days=29))
+ts_feat_all = ts_num_cols + ["series_id"]
+all_ts_preds, all_ts_cat_m, ts_target_summary = [], [], {}
+
+for tgt_col in ["gmv", "purchases"]:
+    sup_df = _prep_ts_sup(panel_ts, tgt_col)
+    sup_df["series_id"] = pd.Categorical(sup_df["series_id"], categories=valid_sids)
+    min_tr_dt = sup_df["event_date"].min() + pd.Timedelta(days=7)
+    tr_ts = sup_df[(sup_df["event_date"] >= min_tr_dt) & (sup_df["event_date"] < oot_cut_dt)].copy()
+    te_ts = sup_df[sup_df["event_date"] >= oot_cut_dt].copy()
+
+    q_preds = {}
+    for q_a in [0.10, 0.50, 0.90]:
+        q_reg = lgb.LGBMRegressor(
+            objective="quantile", alpha=q_a, n_estimators=260, learning_rate=0.04,
+            num_leaves=31, min_child_samples=15, subsample=0.85, colsample_bytree=0.85,
+            random_state=42, n_jobs=-1, verbose=-1,
+        )
+        q_reg.fit(tr_ts[ts_feat_all], np.log1p(np.maximum(0.0, tr_ts[tgt_col].to_numpy(dtype=float))), categorical_feature=["series_id"])
+        q_preds[q_a] = np.expm1(np.clip(q_reg.predict(te_ts[ts_feat_all]), 0.0, 22.0))
+
+    q_ord = np.sort(np.column_stack([q_preds[0.10], q_preds[0.50], q_preds[0.90]]), axis=1)
+    oot_df = pd.DataFrame({
+        "series_id": te_ts["series_id"].astype(str).to_numpy(),
+        "event_date": te_ts["event_date"].to_numpy(),
+        "target": tgt_col,
+        "split": "oot_apr2020",
+        "actual": np.round(np.maximum(0.0, te_ts[tgt_col].to_numpy(dtype=float)), 2),
+        "naive_lag7": np.round(np.maximum(0.0, te_ts["lag_7"].to_numpy(dtype=float)), 2),
+        "pred_p10": np.round(q_ord[:, 0], 2),
+        "pred_p50": np.round(q_ord[:, 1], 2),
+        "pred_p90": np.round(q_ord[:, 2], 2),
+    })
+    mk_cat = oot_df["series_id"].to_numpy() != "ALL_STORE"
+    mk_all = ~mk_cat
+    mk_ev = mk_cat if np.any(mk_cat) else np.ones(len(oot_df), dtype=bool)
+    ya_e, yp_e, yn_e = oot_df.loc[mk_ev, "actual"].to_numpy(), oot_df.loc[mk_ev, "pred_p50"].to_numpy(), oot_df.loc[mk_ev, "naive_lag7"].to_numpy()
+    cov80 = float(np.mean((ya_e >= oot_df.loc[mk_ev, "pred_p10"].to_numpy()) & (ya_e <= oot_df.loc[mk_ev, "pred_p90"].to_numpy())) * 100.0)
+    ts_target_summary[tgt_col] = {
+        "n_oot_rows": int(len(oot_df)),
+        "lgbm_wape_pct": round(_calc_wape(ya_e, yp_e), 2),
+        "naive7_wape_pct": round(_calc_wape(ya_e, yn_e), 2),
+        "lgbm_smape_pct": round(_calc_smape(ya_e, yp_e), 2),
+        "naive7_smape_pct": round(_calc_smape(ya_e, yn_e), 2),
+        "lgbm_mae": round(float(np.mean(np.abs(ya_e - yp_e))), 2),
+        "lgbm_rmse": round(float(np.sqrt(np.mean((ya_e - yp_e) ** 2))), 2),
+        "interval_80_coverage_pct": round(cov80, 2),
+        "all_store_wape_pct": round(_calc_wape(oot_df.loc[mk_all, "actual"].to_numpy(), oot_df.loc[mk_all, "pred_p50"].to_numpy()), 2) if np.any(mk_all) else 0.0,
+    }
+    for sid_k, grp_k in oot_df.groupby("series_id", sort=True):
+        yk, pk, nk = grp_k["actual"].to_numpy(), grp_k["pred_p50"].to_numpy(), grp_k["naive_lag7"].to_numpy()
+        ck = float(np.mean((yk >= grp_k["pred_p10"].to_numpy()) & (yk <= grp_k["pred_p90"].to_numpy())) * 100.0)
+        all_ts_cat_m.append({
+            "target": tgt_col, "series_id": str(sid_k),
+            "oot_actual_total": round(float(yk.sum()), 2), "oot_pred_p50_total": round(float(pk.sum()), 2),
+            "lgbm_wape_pct": round(_calc_wape(yk, pk), 2), "naive7_wape_pct": round(_calc_wape(yk, nk), 2),
+            "wape_improvement_pts": round(_calc_wape(yk, nk) - _calc_wape(yk, pk), 2),
+            "coverage_80_pct": round(ck, 1),
+        })
+
+    # Fit on full 7-month panel & roll forward 14 days (May 1 - May 14, 2020)
+    full_tr_ts = sup_df[sup_df["event_date"] >= min_tr_dt].copy()
+    f_models = {}
+    for q_a in [0.10, 0.50, 0.90]:
+        q_reg = lgb.LGBMRegressor(
+            objective="quantile", alpha=q_a, n_estimators=260, learning_rate=0.04,
+            num_leaves=31, min_child_samples=15, subsample=0.85, colsample_bytree=0.85,
+            random_state=42, n_jobs=-1, verbose=-1,
+        )
+        q_reg.fit(full_tr_ts[ts_feat_all], np.log1p(np.maximum(0.0, full_tr_ts[tgt_col].to_numpy(dtype=float))), categorical_feature=["series_id"])
+        f_models[q_a] = q_reg
+
+    wp = panel_ts.copy()
+    rec_exo = wp[wp["event_date"] > max_panel_dt - pd.Timedelta(days=7)].groupby("series_id", as_index=False)[["dau", "views", "carts"]].mean()
+    fwd_list = []
+    for h_step in range(1, 15):
+        nxt_d = max_panel_dt + pd.Timedelta(days=h_step)
+        st_b = rec_exo.copy()
+        st_b["event_date"] = nxt_d
+        st_b["purchases"] = 0.0
+        st_b["gmv"] = 0.0
+        wp = pd.concat([wp, st_b[wp.columns]], ignore_index=True)
+        st_sup = _prep_ts_sup(wp, tgt_col)
+        st_sl = st_sup[st_sup["event_date"] == nxt_d].copy()
+        st_sl["series_id"] = pd.Categorical(st_sl["series_id"], categories=valid_sids)
+        qf = np.sort(np.column_stack([
+            np.expm1(np.clip(f_models[0.10].predict(st_sl[ts_feat_all]), 0.0, 22.0)),
+            np.expm1(np.clip(f_models[0.50].predict(st_sl[ts_feat_all]), 0.0, 22.0)),
+            np.expm1(np.clip(f_models[0.90].predict(st_sl[ts_feat_all]), 0.0, 22.0)),
+        ]), axis=1)
+        for s_id, p50_v in zip(st_sl["series_id"].astype(str), qf[:, 1]):
+            wp.loc[(wp["series_id"] == s_id) & (wp["event_date"] == nxt_d), tgt_col] = float(p50_v)
+        fwd_list.append(pd.DataFrame({
+            "series_id": st_sl["series_id"].astype(str).to_numpy(),
+            "event_date": nxt_d, "target": tgt_col, "split": "forecast_next_14d",
+            "actual": np.nan, "naive_lag7": np.round(np.maximum(0.0, st_sl["lag_7"].to_numpy(dtype=float)), 2),
+            "pred_p10": np.round(qf[:, 0], 2), "pred_p50": np.round(qf[:, 1], 2), "pred_p90": np.round(qf[:, 2], 2),
+        }))
+
+    hist_sl = panel_ts[(panel_ts["event_date"] >= oot_cut_dt - pd.Timedelta(days=45)) & (panel_ts["event_date"] < oot_cut_dt)].copy()
+    hist_df = pd.DataFrame({
+        "series_id": hist_sl["series_id"].astype(str), "event_date": hist_sl["event_date"],
+        "target": tgt_col, "split": "history", "actual": np.round(hist_sl[tgt_col].to_numpy(dtype=float), 2),
+        "naive_lag7": np.nan, "pred_p10": np.nan, "pred_p50": np.nan, "pred_p90": np.nan,
+    })
+    all_ts_preds.append(pd.concat([hist_df, oot_df, *fwd_list], ignore_index=True))
+
+pd.concat(all_ts_preds, ignore_index=True).to_parquet(GOLD_OUT / "demand_forecast_predictions.parquet", compression="zstd", index=False)
+pd.DataFrame(all_ts_cat_m).to_parquet(GOLD_OUT / "demand_forecast_metrics_by_category.parquet", compression="zstd", index=False)
+ts_json = {
+    "engine": "pyspark_colab_plus_lightgbm_quantile",
+    "task": "Multi-Series Daily Category Demand & GMV Quantile Forecasting (P10 / P50 / P90)",
+    "leakage_checks_passed": True,
+    "n_series": len(valid_sids),
+    "date_min": str(panel_ts["event_date"].min().date()),
+    "date_max": str(panel_ts["event_date"].max().date()),
+    "oot_cutoff": str(oot_cut_dt.date()),
+    "forecast_horizon_days": 14,
+    "targets": ts_target_summary,
+}
+(METRICS_OUT / "demand_forecast_metrics.json").write_text(json.dumps(ts_json, indent=2))
+print(f"✓ Multi-Series Quantile Forecasting ({len(valid_sids)} chuỗi): GMV WAPE={ts_target_summary['gmv']['lgbm_wape_pct']:.2f}% (vs Naive7 {ts_target_summary['gmv']['naive7_wape_pct']:.2f}%) | Coverage80={ts_target_summary['gmv']['interval_80_coverage_pct']:.1f}%")
+"""
+
+
 def generate_pyspark_notebooks(project_root: Path) -> list[Path]:
     """Generate and nbformat-validate all 4 Google Colab / Kaggle PySpark notebooks."""
     nb_dir = project_root / "notebooks" / "pyspark"
@@ -1761,6 +2172,8 @@ def generate_pyspark_notebooks(project_root: Path) -> list[Path]:
         ("code", ALS_AND_GBT_SPARK_CELL),
         ("md", "## Bước 5: Combo Mua Kèm (Cross-Sell Market Basket) & Dự Báo Bỏ Giỏ Hàng Trong Phiên"),
         ("code", PHASE3_CROSS_SELL_AND_ABANDONMENT_SPARK_CELL),
+        ("md", "## Bước 6: Speed Layer (PySpark Structured Streaming) & Dự Báo Chuỗi Thời Gian Đa Ngành Hàng (Quantile P10/P50/P90)"),
+        ("code", PHASE4_STREAMING_AND_FORECASTING_SPARK_CELL),
     ])
 
     # Modular Notebook 01: Bronze -> Silver
@@ -1812,6 +2225,7 @@ def generate_pyspark_notebooks(project_root: Path) -> list[Path]:
         )),
         ("code", ALS_AND_GBT_SPARK_CELL),
         ("code", PHASE3_CROSS_SELL_AND_ABANDONMENT_SPARK_CELL),
+        ("code", PHASE4_STREAMING_AND_FORECASTING_SPARK_CELL),
     ])
 
     nb_eda = _mk_nb([

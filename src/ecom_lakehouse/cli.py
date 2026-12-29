@@ -11,10 +11,12 @@ from ecom_lakehouse.config import load_settings
 from ecom_lakehouse.ingestion.bronze_to_silver import build_all_silver
 from ecom_lakehouse.ingestion.download import download_month, generate_synthetic_lakehouse
 from ecom_lakehouse.models.cart_abandonment import train_cart_abandonment
+from ecom_lakehouse.models.demand_forecasting import train_demand_forecasting
 from ecom_lakehouse.models.purchase_pred import train_purchase_propensity
 from ecom_lakehouse.models.recommender import train_and_evaluate_recommender
 from ecom_lakehouse.models.segmentation import train_user_segmentation
 from ecom_lakehouse.quality.validator import compile_dq_summary
+from ecom_lakehouse.streaming.speed_layer import run_speed_layer_streaming
 
 app = typer.Typer(
     name="ecom",
@@ -124,6 +126,25 @@ def build_cross_sell_cmd(
     """Phân tích combo mua kèm trong phiên (Cross-Sell Market Basket) cấp sản phẩm & ngành hàng."""
     settings, cfg = load_settings(data_root=data_root)
     build_cross_sell_marts(settings, cfg)
+
+
+@app.command("run-streaming")
+def run_streaming_cmd(
+    data_root: Path | None = typer.Option(None, help="Ghi đè thư mục DATA_ROOT."),
+) -> None:
+    """Chạy Speed Layer Micro-Batch Streaming (5-min Window + Cảnh báo sập thanh toán / Flash-Sale / Bot)."""
+    settings, cfg = load_settings(data_root=data_root)
+    run_speed_layer_streaming(settings, cfg)
+
+
+@app.command("train-forecasting")
+def train_forecasting_cmd(
+    rebuild_features: bool = typer.Option(False, help="Tổng hợp lại bảng daily_category_kpis từ Silver."),
+    data_root: Path | None = typer.Option(None, help="Ghi đè thư mục DATA_ROOT."),
+) -> None:
+    """Huấn luyện mô hình dự báo chuỗi thời gian Nhu cầu & GMV đa ngành hàng (Quantile P10/P50/P90)."""
+    settings, cfg = load_settings(data_root=data_root)
+    train_demand_forecasting(settings, cfg, rebuild_features=rebuild_features)
 
 
 @app.command("train-all")

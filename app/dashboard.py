@@ -104,14 +104,16 @@ def main() -> None:
             "6. Độ Co Giãn Giá & Chiến Lược Thương Hiệu",
             "7. Dự Báo Bỏ Giỏ Hàng Trong Phiên",
             "8. Combo Mua Kèm (Cross-Sell Market Basket)",
+            "9. Speed Layer Streaming & Cảnh Báo Thời Gian Thực",
+            "10. Dự Báo Chuỗi Thời Gian Nhu Cầu & GMV (P10–P90)",
         ],
     )
 
     st.sidebar.divider()
     st.sidebar.markdown(
-        "**Kiến trúc**: Hybrid Medallion Lakehouse  \n"
-        "- Cục bộ: DuckDB + Polars + LightGBM  \n"
-        "- Đám mây: PySpark 3.5 (Colab / Kaggle)  \n"
+        "**Kiến trúc**: Lambda Medallion Lakehouse  \n"
+        "- Batch & ML: DuckDB + Polars + LightGBM  \n"
+        "- Cloud & Stream: PySpark 3.5 Structured Streaming  \n"
         "- Không rò rỉ mục tiêu & thời gian"
     )
 
@@ -140,8 +142,12 @@ def main() -> None:
         render_pricing_brand_page(gold)
     elif page.startswith("7."):
         render_cart_abandonment_page(gold, metrics_dir)
-    else:
+    elif page.startswith("8."):
         render_cross_sell_page(gold)
+    elif page.startswith("9."):
+        render_streaming_page(gold, metrics_dir)
+    else:
+        render_forecasting_page(gold, metrics_dir)
 
 
 def render_executive_page(gold: Path, daily_df: pd.DataFrame) -> None:
@@ -927,6 +933,230 @@ def render_cross_sell_page(gold: Path) -> None:
             use_container_width=True,
             hide_index=True,
         )
+
+
+def render_streaming_page(gold: Path, metrics_dir: Path) -> None:
+    st.title("Speed Layer: Spark Structured Streaming & Cảnh Báo Vận Hành Thời Gian Thực")
+    st.caption(
+        "Giám sát luồng clickstream theo cửa sổ trượt 5 phút (Watermark 10 phút) để bắt tức thời sự cố sập cổng thanh toán, "
+        "đột biến Flash-Sale (>3σ) và cơn bão Bot tốc độ cao."
+    )
+
+    win_df = load_parquet_df(str(gold / "streaming_window_metrics.parquet"))
+    alerts_df = load_parquet_df(str(gold / "streaming_alerts.parquet"))
+    s_metrics = load_json_file(str(metrics_dir / "streaming_metrics.json"))
+
+    if win_df is None or win_df.empty:
+        st.info("Hãy chạy `uv run ecom run-streaming` hoặc đồng bộ từ Colab để tạo dữ liệu Speed Layer Streaming.")
+        return
+
+    wdf = win_df.copy()
+    wdf["window_start"] = pd.to_datetime(wdf["window_start"])
+    for col in ["total_events", "views", "carts", "purchases", "gmv", "bot_events"]:
+        wdf[col] = pd.to_numeric(wdf[col], errors="coerce").fillna(0.0)
+    wdf["stream_date"] = wdf["window_start"].dt.strftime("%Y-%m-%d")
+
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric("Cửa Sổ Luồng (5 Phút)", f"{len(wdf):,}")
+    c2.metric("Sự Kiện Qua Luồng", _fmt_compact(float(wdf["total_events"].sum())))
+    c3.metric("Đỉnh Traffic / 5 Phút", f"{int(wdf['total_events'].max()):,}")
+    c4.metric("Đỉnh GMV / 5 Phút", _fmt_compact(float(wdf["gmv"].max()), "$"))
+    n_al = int(s_metrics["n_alerts"]) if s_metrics and "n_alerts" in s_metrics else (len(alerts_df) if alerts_df is not None else 0)
+    c5.metric("Cảnh Báo Phát Hiện", f"{n_al:,}")
+
+    avail_days = ["Tất cả ngày phát lại"] + sorted(wdf["stream_date"].unique().tolist())
+    col_f1, col_f2 = st.columns([1.3, 1.7])
+    with col_f1:
+        sel_day = st.selectbox("Chọn Ngày Phát Lại Luồng Sự Kiện (Micro-Batch Replay)", avail_days)
+    sub_w = wdf if sel_day == "Tất cả ngày phát lại" else wdf[wdf["stream_date"] == sel_day].copy()
+    with col_f2:
+        max_idx = max(1, len(sub_w))
+        step_n = st.slider(" Tua Dòng Thời Gian (Số Cửa Sổ 5 Phút Đã Phát)", min_value=min(12, max_idx), max_value=max_idx, value=max_idx)
+    replay_w = sub_w.iloc[:step_n].copy()
+
+    fig_st = go.Figure()
+    fig_st.add_trace(
+        go.Scatter(
+            x=replay_w["window_start"],
+            y=replay_w["total_events"],
+            mode="lines",
+            name="Lưu Lượng (Sự Kiện / 5m)",
+            line={"color": "#3B82F6", "width": 2},
+        )
+    )
+    fig_st.add_trace(
+        go.Scatter(
+            x=replay_w["window_start"],
+            y=replay_w["gmv"],
+            mode="lines",
+            name="Doanh Thu GMV ($ / 5m)",
+            yaxis="y2",
+            line={"color": "#10B981", "width": 2},
+        )
+    )
+    anom_pts = replay_w[replay_w["anomaly_status"] != "NORMAL"]
+    if not anom_pts.empty:
+        color_map = {
+            "CRITICAL_CHECKOUT_OUTAGE": "#EF4444",
+            "FLASH_SALE_GMV_SURGE": "#F59E0B",
+            "BOT_TRAFFIC_BURST": "#8B5CF6",
+        }
+        for a_type, grp in anom_pts.groupby("anomaly_status"):
+            fig_st.add_trace(
+                go.Scatter(
+                    x=grp["window_start"],
+                    y=grp["total_events"],
+                    mode="markers",
+                    name=f"Cảnh báo: {a_type}",
+                    marker={"color": color_map.get(str(a_type), "#EF4444"), "size": 8, "symbol": "diamond"},
+                )
+            )
+    fig_st.update_layout(
+        height=390,
+        xaxis_title="Thời Gian Cửa Sổ (UTC)",
+        yaxis={"title": "Sự Kiện / 5 Phút"},
+        yaxis2={"title": "GMV ($ / 5 Phút)", "overlaying": "y", "side": "right"},
+        legend={"orientation": "h", "y": 1.12},
+    )
+    st.plotly_chart(fig_st, use_container_width=True)
+
+    if alerts_df is not None and not alerts_df.empty:
+        adf = alerts_df.copy()
+        adf["window_start"] = pd.to_datetime(adf["window_start"])
+        if sel_day != "Tất cả ngày phát lại":
+            adf = adf[adf["window_start"].dt.strftime("%Y-%m-%d") == sel_day]
+        col_a1, col_a2 = st.columns([1.0, 1.8])
+        with col_a1:
+            st.subheader("Phân Bổ Cảnh Báo Theo Loại")
+            cnt_df = adf["alert_type"].value_counts().reset_index()
+            cnt_df.columns = ["Loại Cảnh Báo", "Số Cửa Sổ"]
+            fig_ac = px.bar(cnt_df, x="Loại Cảnh Báo", y="Số Cửa Sổ", color="Loại Cảnh Báo", text_auto=True)
+            fig_ac.update_layout(height=320, showlegend=False, xaxis_title="")
+            st.plotly_chart(fig_ac, use_container_width=True)
+        with col_a2:
+            st.subheader("Nhật Ký Sự Cố Thời Gian Thực (Incident Feed)")
+            st.dataframe(adf.sort_values("z_score", ascending=False).head(50), use_container_width=True, hide_index=True)
+
+
+def render_forecasting_page(gold: Path, metrics_dir: Path) -> None:
+    st.title("Dự Báo Chuỗi Thời Gian Nhu Cầu & GMV Đa Ngành Hàng (Quantile P10–P50–P90)")
+    st.caption(
+        "Mô hình Global Multi-Series LightGBM Quantile Regressor dự báo đồng thời phân vị P10 / P50 / P90 (khoảng tin cậy 80%) "
+        "cho Toàn sàn & 13 ngành hàng cấp 1, kiểm định Out-of-Time tháng 04/2020 và phóng chiếu 14 ngày tiếp theo."
+    )
+
+    preds_df = load_parquet_df(str(gold / "demand_forecast_predictions.parquet"))
+    cat_m_df = load_parquet_df(str(gold / "demand_forecast_metrics_by_category.parquet"))
+    f_metrics = load_json_file(str(metrics_dir / "demand_forecast_metrics.json"))
+
+    if preds_df is None or preds_df.empty or f_metrics is None:
+        st.info("Hãy chạy `uv run ecom train-forecasting` hoặc đồng bộ từ Colab để tạo dữ liệu dự báo chuỗi thời gian.")
+        return
+
+    pdf = preds_df.copy()
+    pdf["event_date"] = pd.to_datetime(pdf["event_date"])
+
+    ctl1, ctl2 = st.columns([1.2, 1.5])
+    with ctl1:
+        tgt = st.segmented_control(
+            "Chỉ Tiêu Dự Báo",
+            options=["gmv", "purchases"],
+            default="gmv",
+            format_func=lambda x: "Doanh Thu GMV ($)" if x == "gmv" else "Số Đơn Mua Hàng",
+        ) or "gmv"
+    series_opts = sorted(pdf["series_id"].unique().tolist(), key=lambda s: (0 if s == "ALL_STORE" else 1, s))
+    with ctl2:
+        sel_sid = st.selectbox("Chọn Chuỗi Thời Gian (Toàn Sàn hoặc Ngành Hàng cat_l1)", series_opts)
+
+    tm = f_metrics["targets"][tgt]
+    sub_p = pdf[(pdf["target"] == tgt) & (pdf["series_id"] == sel_sid)].sort_values("event_date").copy()
+    fwd_p = sub_p[sub_p["split"] == "forecast_next_14d"]
+    fwd_p50_sum = float(fwd_p["pred_p50"].sum()) if not fwd_p.empty else 0.0
+    fwd_safety_buf = float((fwd_p["pred_p90"] - fwd_p["pred_p50"]).clip(lower=0.0).sum()) if not fwd_p.empty else 0.0
+    unit_pfx = "$" if tgt == "gmv" else ""
+
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric(
+        "Sai Số WAPE (OOT T04/2020)",
+        f"{tm['lgbm_wape_pct']:.2f}%",
+        delta=f"{tm['lgbm_wape_pct'] - tm['naive7_wape_pct']:+.2f} đ.% vs Naive-7d",
+        delta_color="inverse",
+    )
+    k2.metric("Độ Phủ Khoảng Tin Cậy 80% (P10–P90)", f"{tm['interval_80_coverage_pct']:.1f}%")
+    k3.metric("Tổng Dự Báo P50 (14 Ngày Tới)", _fmt_compact(fwd_p50_sum, unit_pfx))
+    k4.metric("Đệm An Toàn P90 − P50 (14 Ngày)", _fmt_compact(fwd_safety_buf, unit_pfx))
+
+    st.subheader(f"Biểu Đồ Quạt Phân Vị P10–P50–P90: `{sel_sid}`")
+    fc_part = sub_p[sub_p["split"].isin(["oot_apr2020", "forecast_next_14d"])].copy()
+    act_part = sub_p[sub_p["actual"].notna()].copy()
+
+    fig_f = go.Figure()
+    if not fc_part.empty:
+        fig_f.add_trace(
+            go.Scatter(
+                x=pd.concat([fc_part["event_date"], fc_part["event_date"].iloc[::-1]]),
+                y=pd.concat([fc_part["pred_p90"], fc_part["pred_p10"].iloc[::-1]]),
+                fill="toself",
+                fillcolor="rgba(16, 185, 129, 0.20)",
+                line={"color": "rgba(255,255,255,0)"},
+                name="Khoảng Tin Cậy 80% [P10, P90]",
+            )
+        )
+        fig_f.add_trace(
+            go.Scatter(
+                x=fc_part["event_date"],
+                y=fc_part["naive_lag7"],
+                mode="lines",
+                name="Seasonal Naive (t-7)",
+                line={"color": "#9CA3AF", "width": 1.5, "dash": "dot"},
+            )
+        )
+        fig_f.add_trace(
+            go.Scatter(
+                x=fc_part["event_date"],
+                y=fc_part["pred_p50"],
+                mode="lines+markers",
+                name="Dự Báo Trung Vị LightGBM (P50)",
+                line={"color": "#10B981", "width": 2.5},
+            )
+        )
+    if not act_part.empty:
+        fig_f.add_trace(
+            go.Scatter(
+                x=act_part["event_date"],
+                y=act_part["actual"],
+                mode="lines+markers",
+                name="Thực Tế (Actual)",
+                line={"color": "#1D4ED8", "width": 2},
+            )
+        )
+    fig_f.update_layout(
+        height=410,
+        xaxis_title="Ngày",
+        yaxis_title="GMV ($)" if tgt == "gmv" else "Số Đơn Mua",
+        legend={"orientation": "h", "y": 1.12},
+    )
+    st.plotly_chart(fig_f, use_container_width=True)
+
+    if cat_m_df is not None and not cat_m_df.empty:
+        st.subheader("Bảng Xếp Hạng Độ Chính Xác Theo Ngành Hàng (OOT Tháng 04/2020: LightGBM vs. Seasonal Naive-7d)")
+        cm = cat_m_df[cat_m_df["target"] == tgt].sort_values("oot_actual_total", ascending=False).copy()
+        col_c1, col_c2 = st.columns([1.1, 1.4])
+        with col_c1:
+            cm_melt = cm.melt(
+                id_vars=["series_id"],
+                value_vars=["lgbm_wape_pct", "naive7_wape_pct"],
+                var_name="Mô Hình",
+                value_name="WAPE (%)",
+            )
+            cm_melt["Mô Hình"] = cm_melt["Mô Hình"].replace(
+                {"lgbm_wape_pct": "LightGBM Quantile (P50)", "naive7_wape_pct": "Seasonal Naive (t-7)"}
+            )
+            fig_cm = px.bar(cm_melt, x="WAPE (%)", y="series_id", color="Mô Hình", barmode="group", orientation="h")
+            fig_cm.update_layout(height=380, yaxis_title="")
+            st.plotly_chart(fig_cm, use_container_width=True)
+        with col_c2:
+            st.dataframe(cm, use_container_width=True, hide_index=True)
 
 
 if __name__ == "__main__":
