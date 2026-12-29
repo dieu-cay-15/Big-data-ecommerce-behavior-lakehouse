@@ -103,6 +103,7 @@ def main() -> None:
             "5. Demo Hệ Thống Gợi Ý Sản Phẩm",
             "6. Độ Co Giãn Giá & Chiến Lược Thương Hiệu",
             "7. Dự Báo Bỏ Giỏ Hàng Trong Phiên",
+            "8. Combo Mua Kèm (Cross-Sell Market Basket)",
         ],
     )
 
@@ -137,8 +138,10 @@ def main() -> None:
         render_recommender_page(gold, metrics_dir, models_dir)
     elif page.startswith("6."):
         render_pricing_brand_page(gold)
-    else:
+    elif page.startswith("7."):
         render_cart_abandonment_page(gold, metrics_dir)
+    else:
+        render_cross_sell_page(gold)
 
 
 def render_executive_page(gold: Path, daily_df: pd.DataFrame) -> None:
@@ -837,6 +840,93 @@ def render_cart_abandonment_page(gold: Path, metrics_dir: Path) -> None:
             k2.metric("Precision / Recall", f"{row['precision']*100:.1f}% / {row['recall']*100:.1f}%")
             k3.metric("GMV Giỏ Hàng Rủi Ro", _fmt_compact(float(row["at_risk_gmv"]), "$"))
             st.dataframe(thr_df, use_container_width=True, hide_index=True)
+
+
+def render_cross_sell_page(gold: Path) -> None:
+    st.title("Combo Mua Kèm Trong Phiên (Cross-Sell Market Basket)")
+    st.caption("Phân tích đồng xuất hiện trong cùng phiên mua (Co-occurrence + Support + Confidence + Lift) ở cả cấp Ngành hàng (cat_l2) và Sản phẩm.")
+
+    prod_df = load_parquet_df(str(gold / "cross_sell_product_pairs.parquet"))
+    cat_df = load_parquet_df(str(gold / "cross_sell_category_pairs.parquet"))
+
+    if (prod_df is None or prod_df.empty) and (cat_df is None or cat_df.empty):
+        st.info("Hãy chạy `uv run ecom build-cross-sell` hoặc đồng bộ từ Colab để tạo bảng Cross-Sell Market Basket.")
+        return
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Cặp Sản Phẩm Mua Kèm", f"{len(prod_df):,}" if prod_df is not None else "0")
+    c2.metric("Cặp Ngành Hàng (cat_l2)", f"{len(cat_df):,}" if cat_df is not None else "0")
+    if prod_df is not None and not prod_df.empty:
+        top_p = prod_df.sort_values("co_purchases", ascending=False).iloc[0]
+        max_lift = float(prod_df["lift"].astype(float).max())
+        c3.metric("Số Lượt Mua Kèm Top 1", f"{int(top_p['co_purchases']):,}")
+        c4.metric("Lift Sản Phẩm Cao Nhất", f"{max_lift:.1f}x")
+
+    if cat_df is not None and not cat_df.empty:
+        st.subheader("Combo Ngành Hàng (cat_l2) Mua Kèm Phổ Biến Nhất")
+        c_plot = cat_df.head(20).copy()
+        for col in ["support_pct", "confidence_a_to_b", "confidence_b_to_a", "lift"]:
+            c_plot[col] = c_plot[col].astype(float)
+        c_plot["pair_label"] = c_plot["category_a"] + "  +  " + c_plot["category_b"]
+        col_l, col_r = st.columns([1.2, 1.3])
+        with col_l:
+            fig_c = px.bar(
+                c_plot.head(12).sort_values("co_purchases", ascending=True),
+                x="co_purchases",
+                y="pair_label",
+                color="lift",
+                orientation="h",
+                color_continuous_scale="Teal",
+                labels={"co_purchases": "Số Phiên Mua Kèm", "pair_label": "Cặp Ngành Hàng", "lift": "Lift"},
+            )
+            fig_c.update_layout(height=360, yaxis_title="")
+            st.plotly_chart(fig_c, use_container_width=True)
+        with col_r:
+            st.dataframe(
+                c_plot[["category_a", "category_b", "co_purchases", "support_pct", "confidence_a_to_b", "lift"]].rename(
+                    columns={
+                        "category_a": "Ngành A",
+                        "category_b": "Ngành B",
+                        "co_purchases": "Phiên Mua Kèm",
+                        "support_pct": "Support (%)",
+                        "confidence_a_to_b": "Confidence A→B",
+                        "lift": "Lift",
+                    }
+                ),
+                use_container_width=True,
+                hide_index=True,
+            )
+
+    if prod_df is not None and not prod_df.empty:
+        st.divider()
+        st.subheader("Tra Cứu Gợi Ý Mua Kèm Theo Sản Phẩm (Khách Mua A → Gợi Ý B)")
+        p_clean = prod_df.copy()
+        for col in ["price_a", "price_b", "support_pct", "confidence_a_to_b", "lift"]:
+            p_clean[col] = p_clean[col].astype(float)
+        opts_df = p_clean[["product_a", "cat_l1_a", "cat_l2_a", "brand_a", "price_a"]].drop_duplicates("product_a")
+        label_map = {
+            f"{int(r.product_a)} | {r.cat_l1_a}.{r.cat_l2_a} | {r.brand_a} (${r.price_a:.0f})": int(r.product_a)
+            for r in opts_df.head(100).itertuples()
+        }
+        sel_lbl = st.selectbox("Chọn Sản Phẩm Gốc (A)", list(label_map.keys()))
+        sel_pid = label_map[sel_lbl]
+        recs_b = p_clean[p_clean["product_a"] == sel_pid].sort_values(["co_purchases", "lift"], ascending=False)
+        st.dataframe(
+            recs_b[["product_b", "cat_l1_b", "cat_l2_b", "brand_b", "price_b", "co_purchases", "confidence_a_to_b", "lift"]].rename(
+                columns={
+                    "product_b": "Mã SP Mua Kèm (B)",
+                    "cat_l1_b": "Ngành L1",
+                    "cat_l2_b": "Ngành L2",
+                    "brand_b": "Thương Hiệu",
+                    "price_b": "Giá ($)",
+                    "co_purchases": "Phiên Mua Kèm",
+                    "confidence_a_to_b": "Confidence A→B",
+                    "lift": "Lift",
+                }
+            ),
+            use_container_width=True,
+            hide_index=True,
+        )
 
 
 if __name__ == "__main__":

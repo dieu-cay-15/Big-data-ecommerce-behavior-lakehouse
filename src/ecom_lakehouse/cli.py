@@ -5,6 +5,7 @@ from pathlib import Path
 import typer
 from rich.console import Console
 
+from ecom_lakehouse.analytics.cross_sell import build_cross_sell_marts
 from ecom_lakehouse.analytics.gold_marts import build_gold_marts
 from ecom_lakehouse.config import load_settings
 from ecom_lakehouse.ingestion.bronze_to_silver import build_all_silver
@@ -114,6 +115,15 @@ def train_cart_abandonment_cmd(
     """Huấn luyện mô hình dự báo bỏ giỏ hàng trong phiên (tại thời điểm cart đầu tiên)."""
     settings, cfg = load_settings(data_root=data_root)
     train_cart_abandonment(settings, cfg, rebuild_features=rebuild_features)
+
+
+@app.command("build-cross-sell")
+def build_cross_sell_cmd(
+    data_root: Path | None = typer.Option(None, help="Ghi đè thư mục DATA_ROOT."),
+) -> None:
+    """Phân tích combo mua kèm trong phiên (Cross-Sell Market Basket) cấp sản phẩm & ngành hàng."""
+    settings, cfg = load_settings(data_root=data_root)
+    build_cross_sell_marts(settings, cfg)
 
 
 @app.command("train-all")

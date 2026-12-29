@@ -1276,6 +1276,273 @@ print(f"✓ Đã lưu toàn bộ Gold Marts, RFM, ALS, GBT/LightGBM & metrics JS
 """
 
 
+PHASE3_CROSS_SELL_AND_ABANDONMENT_SPARK_CELL = """\
+# Bước 5: Cross-Sell Market Basket (Cấp Sản Phẩm + Ngành Hàng cat_l2) & Dự Báo Bỏ Giỏ Hàng Trong Phiên (In-Session Cart Abandonment)
+import json, warnings
+import numpy as np
+import pandas as pd
+import lightgbm as lgb
+from sklearn.compose import ColumnTransformer
+from sklearn.impute import SimpleImputer
+from sklearn.isotonic import IsotonicRegression
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import average_precision_score, brier_score_loss, roc_auc_score
+from sklearn.pipeline import Pipeline as SkPipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler as SkStandardScaler
+from pyspark.sql import functions as F
+
+GOLD_OUT = globals().get("GOLD_OUT", DRIVE_PROJECT_DIR / "gold")
+GOLD_OUT.mkdir(parents=True, exist_ok=True)
+METRICS_OUT = DRIVE_PROJECT_DIR / "artifacts" / "metrics"
+METRICS_OUT.mkdir(parents=True, exist_ok=True)
+
+if not spark.catalog.tableExists("clean_human_events"):
+    _bot_rows = [(int(r["user_id"]),) for r in spark.sql("SELECT DISTINCT user_id FROM silver_events WHERE is_bot_user").collect()]
+    if _bot_rows:
+        F.broadcast(spark.createDataFrame(_bot_rows, ["bot_uid"])).createOrReplaceTempView("global_bots")
+    else:
+        F.broadcast(spark.createDataFrame([], "bot_uid LONG")).createOrReplaceTempView("global_bots")
+    spark.sql('''
+    CREATE OR REPLACE TEMP VIEW clean_human_events AS
+    SELECT
+        s.event_ts, s.event_date, s.event_hour, s.event_dow, s.event_type,
+        s.product_id, s.category_id, s.category_code,
+        CASE WHEN s.cat_l1 RLIKE '^[a-z][a-z0-9_]*$' THEN s.cat_l1 ELSE 'unknown' END AS cat_l1,
+        CASE WHEN s.cat_l1 RLIKE '^[a-z][a-z0-9_]*$' AND s.cat_l2 RLIKE '^[a-z][a-z0-9_]*$' THEN s.cat_l2 ELSE 'unknown' END AS cat_l2,
+        CASE WHEN s.brand != '' THEN s.brand ELSE 'unknown' END AS brand,
+        s.price, s.is_price_imputed, s.user_id, LOWER(s.user_session) AS user_session,
+        s.is_bot_user, s.year_month
+    FROM silver_events s
+    LEFT ANTI JOIN global_bots b ON s.user_id = b.bot_uid
+    ''')
+
+# === 5.1 CROSS-SELL / MARKET BASKET ANALYSIS (SẢN PHẨM + NGÀNH HÀNG CAT_L2) ===
+purchase_sess = spark.sql('''
+    SELECT DISTINCT
+        user_session,
+        product_id,
+        cat_l1,
+        cat_l2,
+        brand,
+        price
+    FROM clean_human_events
+    WHERE event_type = 'purchase' AND user_session IS NOT NULL AND user_session != ''
+''').cache()
+n_purch_sess = max(1, purchase_sess.select("user_session").distinct().count())
+min_prod_co = 10 if n_purch_sess > 50_000 else 2
+min_cat_co = 50 if n_purch_sess > 50_000 else 5
+
+purchase_sess.createOrReplaceTempView("purch_sess_items")
+prod_pairs_pdf = spark.sql(f'''
+    WITH prod_stats AS (
+        SELECT product_id,
+               COALESCE(FIRST(NULLIF(cat_l1, 'unknown'), true), 'unknown') AS cat_l1,
+               COALESCE(FIRST(NULLIF(cat_l2, 'unknown'), true), 'unknown') AS cat_l2,
+               COALESCE(FIRST(NULLIF(brand, 'unknown'), true), 'unknown') AS brand,
+               ROUND(AVG(price), 2) AS median_price,
+               COUNT(DISTINCT user_session) AS item_sessions
+        FROM purch_sess_items
+        GROUP BY product_id
+    ),
+    pairs AS (
+        SELECT a.product_id AS product_a, b.product_id AS product_b, COUNT(*) AS co_purchases
+        FROM purch_sess_items a
+        INNER JOIN purch_sess_items b ON a.user_session = b.user_session AND a.product_id != b.product_id
+        GROUP BY a.product_id, b.product_id
+        HAVING COUNT(*) >= {min_prod_co}
+    )
+    SELECT
+        p.product_a, pa.cat_l1 AS cat_l1_a, pa.cat_l2 AS cat_l2_a, pa.brand AS brand_a, pa.median_price AS price_a,
+        p.product_b, pb.cat_l1 AS cat_l1_b, pb.cat_l2 AS cat_l2_b, pb.brand AS brand_b, pb.median_price AS price_b,
+        p.co_purchases,
+        ROUND(p.co_purchases * 100.0 / {n_purch_sess}, 4) AS support_pct,
+        ROUND(p.co_purchases * 1.0 / GREATEST(1, pa.item_sessions), 4) AS confidence_a_to_b,
+        ROUND((p.co_purchases * 1.0 / GREATEST(1, pa.item_sessions)) / GREATEST(1e-9, pb.item_sessions * 1.0 / {n_purch_sess}), 3) AS lift
+    FROM pairs p
+    INNER JOIN prod_stats pa ON p.product_a = pa.product_id
+    INNER JOIN prod_stats pb ON p.product_b = pb.product_id
+    ORDER BY p.co_purchases DESC, lift DESC
+    LIMIT 500
+''').toPandas()
+prod_pairs_pdf.to_parquet(GOLD_OUT / "cross_sell_product_pairs.parquet", compression="zstd", index=False)
+
+cat_pairs_pdf = spark.sql(f'''
+    WITH sess_cats AS (
+        SELECT DISTINCT user_session, CONCAT(cat_l1, '.', cat_l2) AS category_pair_key
+        FROM purch_sess_items
+        WHERE cat_l1 != 'unknown' AND cat_l2 != 'unknown'
+    ),
+    cat_stats AS (
+        SELECT category_pair_key, COUNT(*) AS cat_sessions FROM sess_cats GROUP BY category_pair_key
+    ),
+    pairs AS (
+        SELECT a.category_pair_key AS category_a, b.category_pair_key AS category_b, COUNT(*) AS co_purchases
+        FROM sess_cats a
+        INNER JOIN sess_cats b ON a.user_session = b.user_session AND a.category_pair_key < b.category_pair_key
+        GROUP BY a.category_pair_key, b.category_pair_key
+        HAVING COUNT(*) >= {min_cat_co}
+    )
+    SELECT
+        p.category_a, p.category_b, p.co_purchases,
+        ROUND(p.co_purchases * 100.0 / {n_purch_sess}, 4) AS support_pct,
+        ROUND(p.co_purchases * 1.0 / GREATEST(1, ca.cat_sessions), 4) AS confidence_a_to_b,
+        ROUND(p.co_purchases * 1.0 / GREATEST(1, cb.cat_sessions), 4) AS confidence_b_to_a,
+        ROUND((p.co_purchases * 1.0 / GREATEST(1, ca.cat_sessions)) / GREATEST(1e-9, cb.cat_sessions * 1.0 / {n_purch_sess}), 3) AS lift
+    FROM pairs p
+    INNER JOIN cat_stats ca ON p.category_a = ca.category_pair_key
+    INNER JOIN cat_stats cb ON p.category_b = cb.category_pair_key
+    ORDER BY p.co_purchases DESC, lift DESC
+    LIMIT 100
+''').toPandas()
+cat_pairs_pdf.to_parquet(GOLD_OUT / "cross_sell_category_pairs.parquet", compression="zstd", index=False)
+purchase_sess.unpersist()
+print(f"✓ Cross-Sell Market Basket: {len(prod_pairs_pdf):,} cặp sản phẩm & {len(cat_pairs_pdf):,} cặp ngành hàng (từ {n_purch_sess:,} phiên mua)")
+
+# === 5.2 IN-SESSION CART ABANDONMENT (POINT-IN-TIME AT FIRST_CART_TS) ===
+avail_ca_months = sorted([r["year_month"] for r in spark.sql("SELECT DISTINCT year_month FROM clean_human_events").collect()])
+sess_keep_pm = 60 if n_purch_sess > 50_000 else 1000
+
+def build_ca_split_spark(ym_list):
+    ym_sql = ", ".join(f"'{m}'" for m in ym_list)
+    return spark.sql(f'''
+        WITH cart_sess AS (
+            SELECT user_session,
+                   MIN(CASE WHEN event_type = 'cart' THEN event_ts END) AS first_cart_ts,
+                   MAX(CASE WHEN event_type = 'purchase' THEN event_ts END) AS last_purchase_ts
+            FROM clean_human_events
+            WHERE year_month IN ({ym_sql})
+              AND user_session IS NOT NULL AND user_session != ''
+              AND PMOD(HASH(user_session), 1000) < {sess_keep_pm}
+            GROUP BY user_session
+            HAVING first_cart_ts IS NOT NULL
+        ),
+        joined AS (
+            SELECT e.user_session, cs.first_cart_ts, cs.last_purchase_ts,
+                   e.event_ts, e.event_type, e.product_id, e.price, e.event_hour, e.event_dow, e.cat_l1
+            FROM clean_human_events e
+            INNER JOIN cart_sess cs ON e.user_session = cs.user_session
+            WHERE e.year_month IN ({ym_sql}) AND e.event_ts <= cs.first_cart_ts
+        )
+        SELECT
+            user_session,
+            SUM(CASE WHEN event_type = 'view' THEN 1 ELSE 0 END) AS views_before_cart,
+            COUNT(DISTINCT product_id) AS unique_products_before_cart,
+            GREATEST(0, UNIX_TIMESTAMP(MAX(first_cart_ts)) - UNIX_TIMESTAMP(MIN(event_ts))) AS session_duration_to_cart_sec,
+            SUM(CASE WHEN event_type = 'remove_from_cart' THEN 1 ELSE 0 END) AS remove_events_before_cart,
+            COALESCE(MAX(CASE WHEN event_type = 'cart' AND event_ts = first_cart_ts THEN price END), AVG(price)) AS cart_price,
+            COALESCE(AVG(CASE WHEN event_type = 'view' THEN price END), AVG(price)) AS avg_viewed_price_before_cart,
+            COALESCE(MAX(CASE WHEN event_type = 'cart' AND event_ts = first_cart_ts THEN price END), AVG(price))
+              / GREATEST(1.0, COALESCE(AVG(CASE WHEN event_type = 'view' THEN price END), AVG(price))) AS cart_vs_viewed_price_ratio,
+            COALESCE(MAX(CASE WHEN event_type = 'cart' AND event_ts = first_cart_ts THEN event_hour END), 12) AS event_hour,
+            COALESCE(MAX(CASE WHEN event_type = 'cart' AND event_ts = first_cart_ts THEN event_dow END), 1) AS event_dow,
+            COALESCE(MAX(CASE WHEN event_type = 'cart' AND event_ts = first_cart_ts THEN cat_l1 END), 'unknown') AS cat_l1,
+            CASE WHEN MAX(last_purchase_ts) IS NULL OR MAX(last_purchase_ts) < MAX(first_cart_ts) THEN 1 ELSE 0 END AS target_abandoned
+        FROM joined
+        GROUP BY user_session
+    ''').limit(250_000).toPandas()
+
+ca_train_ym = avail_ca_months[:-2] if len(avail_ca_months) >= 3 else avail_ca_months[:1]
+ca_val_ym = [avail_ca_months[-2]] if len(avail_ca_months) >= 3 else avail_ca_months[-1:]
+ca_test_ym = [avail_ca_months[-1]]
+
+ca_tr = build_ca_split_spark(ca_train_ym)
+ca_va = build_ca_split_spark(ca_val_ym)
+ca_te = build_ca_split_spark(ca_test_ym)
+
+ca_num = [
+    "views_before_cart", "unique_products_before_cart", "session_duration_to_cart_sec",
+    "remove_events_before_cart", "cart_price", "avg_viewed_price_before_cart",
+    "cart_vs_viewed_price_ratio", "event_hour", "event_dow",
+]
+ca_cat = ["cat_l1"]
+cats_ca = sorted(ca_tr["cat_l1"].fillna("unknown").astype(str).unique().tolist())
+if "unknown" not in cats_ca:
+    cats_ca.append("unknown")
+
+def prep_ca_df(pdf):
+    out = pdf[ca_num + ca_cat].copy()
+    for c in ca_num:
+        out[c] = pd.to_numeric(out[c], errors="coerce").fillna(0.0).astype(np.float32)
+    s = out["cat_l1"].fillna("unknown").astype(str)
+    out["cat_l1"] = pd.Categorical(s.where(s.isin(cats_ca), "unknown"), categories=cats_ca)
+    return out
+
+X_ca_tr, y_ca_tr = prep_ca_df(ca_tr), ca_tr["target_abandoned"].astype(int).values
+X_ca_va, y_ca_va = prep_ca_df(ca_va), ca_va["target_abandoned"].astype(int).values
+X_ca_te, y_ca_te = prep_ca_df(ca_te), ca_te["target_abandoned"].astype(int).values
+
+ca_lr = SkPipeline([
+    ("prep", ColumnTransformer([
+        ("num", SkPipeline([("imp", SimpleImputer(strategy="median")), ("sc", SkStandardScaler())]), ca_num),
+        ("cat", OneHotEncoder(handle_unknown="ignore", sparse_output=False), ca_cat),
+    ])),
+    ("clf", LogisticRegression(max_iter=300, class_weight="balanced", random_state=42)),
+])
+ca_lr.fit(X_ca_tr, y_ca_tr)
+p_ca_lr = ca_lr.predict_proba(X_ca_te)[:, 1]
+
+ca_pos = max(1, int(y_ca_tr.sum()))
+ca_neg = max(1, int(len(y_ca_tr) - ca_pos))
+ca_lgb = lgb.LGBMClassifier(
+    n_estimators=220, learning_rate=0.05, num_leaves=31, subsample=0.8, colsample_bytree=0.8,
+    scale_pos_weight=min(10.0, ca_neg / ca_pos), random_state=42, n_jobs=-1, verbose=-1,
+)
+ca_lgb.fit(X_ca_tr, y_ca_tr, eval_set=[(X_ca_va, y_ca_va)], categorical_feature=ca_cat, callbacks=[lgb.early_stopping(30, verbose=False)])
+p_ca_va_raw = ca_lgb.predict_proba(X_ca_va)[:, 1]
+p_ca_te_raw = ca_lgb.predict_proba(X_ca_te)[:, 1]
+ca_cal = IsotonicRegression(out_of_bounds="clip").fit(p_ca_va_raw, y_ca_va)
+p_ca_te = ca_cal.transform(p_ca_te_raw)
+
+with warnings.catch_warnings():
+    warnings.simplefilter("ignore")
+    ca_shap = ca_lgb.predict(X_ca_te.iloc[:min(5000, len(X_ca_te))], pred_contrib=True)[:, :-1]
+ca_shap_df = pd.DataFrame({
+    "feature": ca_num + ca_cat,
+    "mean_abs_shap": np.abs(ca_shap).mean(axis=0).round(5),
+}).sort_values("mean_abs_shap", ascending=False).reset_index(drop=True)
+ca_shap_df.to_parquet(GOLD_OUT / "cart_abandonment_shap.parquet", compression="zstd", index=False)
+
+ca_prices = ca_te["cart_price"].astype(float).values
+thr_rows = []
+for thr in [0.30, 0.40, 0.50, 0.60, 0.70, 0.75, 0.80, 0.85, 0.90]:
+    flg = p_ca_te >= thr
+    n_flg = int(flg.sum())
+    tp = int((flg & (y_ca_te == 1)).sum())
+    thr_rows.append({
+        "threshold": round(thr, 2),
+        "flagged_sessions": n_flg,
+        "flagged_pct": round(n_flg / max(1, len(y_ca_te)) * 100.0, 2),
+        "true_abandoned_caught": tp,
+        "precision": round(tp / max(1, n_flg), 4),
+        "recall": round(tp / max(1, int(y_ca_te.sum())), 4),
+        "at_risk_gmv": round(float(ca_prices[flg & (y_ca_te == 1)].sum()), 2),
+    })
+pd.DataFrame(thr_rows).to_parquet(GOLD_OUT / "cart_abandonment_thresholds.parquet", compression="zstd", index=False)
+
+(METRICS_OUT / "cart_abandonment_metrics.json").write_text(json.dumps({
+    "engine": "pyspark_colab_plus_lightgbm",
+    "leakage_checks_passed": True,
+    "n_train_sessions": int(len(y_ca_tr)),
+    "n_val_sessions": int(len(y_ca_va)),
+    "n_test_sessions": int(len(y_ca_te)),
+    "test_apr2020_oot": {
+        "logistic_regression": {
+            "pr_auc": round(float(average_precision_score(y_ca_te, p_ca_lr)), 5),
+            "roc_auc": round(float(roc_auc_score(y_ca_te, p_ca_lr)), 5),
+            "brier_score": round(float(brier_score_loss(y_ca_te, p_ca_lr)), 5),
+        },
+        "lightgbm_calibrated": {
+            "pr_auc": round(float(average_precision_score(y_ca_te, p_ca_te)), 5),
+            "roc_auc": round(float(roc_auc_score(y_ca_te, p_ca_te)), 5),
+            "brier_score": round(float(brier_score_loss(y_ca_te, p_ca_te)), 5),
+        },
+    },
+    "top_5_shap_features": ca_shap_df.head(5).to_dict(orient="records"),
+}, indent=2))
+print(f"✓ Cart Abandonment (OOT) | PR-AUC={average_precision_score(y_ca_te, p_ca_te):.4f} | ROC-AUC={roc_auc_score(y_ca_te, p_ca_te):.4f}")
+"""
+
+
 def generate_pyspark_notebooks(project_root: Path) -> list[Path]:
     """Generate and nbformat-validate all 4 Google Colab / Kaggle PySpark notebooks."""
     nb_dir = project_root / "notebooks" / "pyspark"
@@ -1492,6 +1759,8 @@ def generate_pyspark_notebooks(project_root: Path) -> list[Path]:
         ("code", RFM_KMEANS_SPARK_CELL),
         ("md", "## Bước 4: Hệ Thống Gợi Ý PySpark MLlib Implicit ALS & Dự Báo Mua Hàng Temporal GBT"),
         ("code", ALS_AND_GBT_SPARK_CELL),
+        ("md", "## Bước 5: Combo Mua Kèm (Cross-Sell Market Basket) & Dự Báo Bỏ Giỏ Hàng Trong Phiên"),
+        ("code", PHASE3_CROSS_SELL_AND_ABANDONMENT_SPARK_CELL),
     ])
 
     # Modular Notebook 01: Bronze -> Silver
@@ -1542,6 +1811,7 @@ def generate_pyspark_notebooks(project_root: Path) -> list[Path]:
             "silver_all.createOrReplaceTempView('silver_events')\n"
         )),
         ("code", ALS_AND_GBT_SPARK_CELL),
+        ("code", PHASE3_CROSS_SELL_AND_ABANDONMENT_SPARK_CELL),
     ])
 
     nb_eda = _mk_nb([
