@@ -1,6 +1,7 @@
 # Hệ Thống Lambda Medallion Lakehouse & Machine Learning Hành Vi Thương Mại Điện Tử (411.7 Triệu Sự Kiện)
 
 [![Lakehouse CI](https://github.com/dieu-cay-15/Big-data-ecommerce-behavior-lakehouse/actions/workflows/ci.yml/badge.svg)](https://github.com/dieu-cay-15/Big-data-ecommerce-behavior-lakehouse/actions/workflows/ci.yml)
+[![Streamlit Live App](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://bigdata-ecommerce-lakehouse.streamlit.app/)
 
 Nền tảng **Lambda Medallion Lakehouse** kết hợp **Xử lý Lô (Batch Layer: `DuckDB + Polars` out-of-core cục bộ & `PySpark 3.5+` AQE trên Google Colab)**, **Xử lý Luồng Thời Gian Thực (Speed Layer: `PySpark Structured Streaming` với Watermark & Cửa sổ trượt 5 phút)** và **Hệ sinh thái 6 Mô hình Machine Learning / Dự báo chống rò rỉ dữ liệu (Leakage-Free ML & Quantile Forecasting)** trên toàn bộ **7 tháng dữ liệu thực REES46 Multi-Category Store (`10/2019 – 04/2020`, `411,709,736` dòng thô → `410,325,299` dòng sạch, `$2.01B` GMV)**.
 
@@ -161,7 +162,8 @@ docker compose up --build -d
 ```
 
 ### 3. Deploy 1-Click Lên Streamlit Community Cloud
-Repo đã cấu hình sẵn `requirements.txt`, `runtime.txt` (`python-3.12`), `packages.txt` (`libgomp1`), `.streamlit/config.toml` và `deploy_snapshot/` (`6.95 MB`). Chỉ cần chọn repo `dieu-cay-15/Big-data-ecommerce-behavior-lakehouse`, nhánh `main`, Main file path `app/dashboard.py` là toàn bộ 11 trang chạy live trực tuyến ngay lập tức!
+- **Link Live Public**: [https://bigdata-ecommerce-lakehouse.streamlit.app/](https://bigdata-ecommerce-lakehouse.streamlit.app/) *(nếu mạng nội bộ chặn tên miền `*.streamlit.app`, hãy mở qua 4G/VPN hoặc chạy cục bộ bằng Docker Compose)*
+- Repo đã cấu hình sẵn `requirements.txt`, `runtime.txt` (`python-3.12`), `packages.txt` (`libgomp1`), `.streamlit/config.toml` và `deploy_snapshot/` (`6.95 MB`). Chỉ cần chọn repo `dieu-cay-15/Big-data-ecommerce-behavior-lakehouse`, nhánh `main`, Main file path `app/dashboard.py` là toàn bộ 11 trang chạy live trực tuyến ngay lập tức!
 
 ### 2. Chạy Quy Mô Đầy Đủ 411.7 Triệu Dòng Trên Google Colab (`notebooks/pyspark/`)
 
