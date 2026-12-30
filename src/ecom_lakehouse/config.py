@@ -68,6 +68,19 @@ class PipelineConfig(BaseModel):
         return TemporalWindowSpec(**self.temporal_splits["test_window"])
 
 
+def _default_data_root() -> Path:
+    project_root = Path(__file__).resolve().parents[2]
+    win_root = Path("D:/ecommerce_lakehouse_data")
+    snapshot_root = project_root / "deploy_snapshot"
+    if (win_root / "gold" / "daily_kpis.parquet").exists():
+        return win_root
+    if (snapshot_root / "gold" / "daily_kpis.parquet").exists():
+        return snapshot_root
+    if win_root.exists():
+        return win_root
+    return snapshot_root if snapshot_root.exists() else (project_root / "data")
+
+
 class RuntimeSettings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -75,7 +88,7 @@ class RuntimeSettings(BaseSettings):
         extra="ignore",
     )
 
-    data_root: Path = Field(default=Path("D:/ecommerce_lakehouse_data"), alias="DATA_ROOT")
+    data_root: Path = Field(default_factory=_default_data_root, alias="DATA_ROOT")
     duckdb_memory_limit: str | None = Field(default=None, alias="DUCKDB_MEMORY_LIMIT")
     duckdb_threads: int | None = Field(default=None, alias="DUCKDB_THREADS")
     config_path: Path = Field(
@@ -139,8 +152,16 @@ def load_settings(data_root: Path | None = None, config_path: Path | None = None
     if config_path is not None:
         kwargs["config_path"] = Path(config_path)
     settings = RuntimeSettings(**kwargs)
+    snapshot_root = settings.project_root / "deploy_snapshot"
+    if (
+        data_root is None
+        and not (settings.data_root / "gold" / "daily_kpis.parquet").exists()
+        and (snapshot_root / "gold" / "daily_kpis.parquet").exists()
+    ):
+        settings.data_root = snapshot_root
     cfg = load_pipeline_config(settings.config_path)
-    settings.ensure_dirs()
+    if settings.data_root.resolve() != snapshot_root.resolve():
+        settings.ensure_dirs()
     return settings, cfg
 
 

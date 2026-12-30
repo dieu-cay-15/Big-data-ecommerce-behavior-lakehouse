@@ -1,0 +1,41 @@
+{
+  "engine": "pyspark_colab_plus_lightgbm",
+  "leakage_checks_passed": true,
+  "n_train_sessions": 250000,
+  "n_val_sessions": 97943,
+  "n_test_sessions": 109367,
+  "test_apr2020_oot": {
+    "logistic_regression": {
+      "pr_auc": 0.602,
+      "roc_auc": 0.5409,
+      "brier_score": 0.2556
+    },
+    "lightgbm_calibrated": {
+      "pr_auc": 0.64951,
+      "roc_auc": 0.59342,
+      "brier_score": 0.24467
+    }
+  },
+  "top_5_shap_features": [
+    {
+      "feature": "session_duration_to_cart_sec",
+      "mean_abs_shap": 0.28291
+    },
+    {
+      "feature": "cat_l1",
+      "mean_abs_shap": 0.18769
+    },
+    {
+      "feature": "cart_price",
+      "mean_abs_shap": 0.13726
+    },
+    {
+      "feature": "event_dow",
+      "mean_abs_shap": 0.09551
+    },
+    {
+      "feature": "event_hour",
+      "mean_abs_shap": 0.07241
+    }
+  ]
+}

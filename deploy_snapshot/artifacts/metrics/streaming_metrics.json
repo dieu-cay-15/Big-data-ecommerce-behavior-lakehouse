@@ -1,0 +1,16 @@
+{
+  "engine": "pyspark_structured_streaming",
+  "window_duration": "5 minutes",
+  "watermark_delay": "10 minutes",
+  "n_windows": 2304,
+  "total_streamed_events": 32337488,
+  "total_streamed_gmv": 124385443.75,
+  "n_alerts": 565,
+  "alerts_by_type": {
+    "CRITICAL_CHECKOUT_OUTAGE": 452,
+    "FLASH_SALE_GMV_SURGE": 76,
+    "BOT_TRAFFIC_BURST": 37
+  },
+  "peak_5m_events": 41365,
+  "peak_5m_gmv": 530011.03
+}

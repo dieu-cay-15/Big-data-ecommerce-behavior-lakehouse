@@ -1,0 +1,34 @@
+{
+  "engine": "pyspark_colab_plus_lightgbm_quantile",
+  "task": "Multi-Series Daily Category Demand & GMV Quantile Forecasting (P10 / P50 / P90)",
+  "leakage_checks_passed": true,
+  "n_series": 14,
+  "date_min": "2019-10-01",
+  "date_max": "2020-04-30",
+  "oot_cutoff": "2020-04-01",
+  "forecast_horizon_days": 14,
+  "targets": {
+    "gmv": {
+      "n_oot_rows": 420,
+      "lgbm_wape_pct": 24.84,
+      "naive7_wape_pct": 28.13,
+      "lgbm_smape_pct": 43.95,
+      "naive7_smape_pct": 49.0,
+      "lgbm_mae": 147891.46,
+      "lgbm_rmse": 522861.56,
+      "interval_80_coverage_pct": 63.08,
+      "all_store_wape_pct": 25.74
+    },
+    "purchases": {
+      "n_oot_rows": 420,
+      "lgbm_wape_pct": 20.05,
+      "naive7_wape_pct": 30.2,
+      "lgbm_smape_pct": 36.56,
+      "naive7_smape_pct": 49.81,
+      "lgbm_mae": 457.62,
+      "lgbm_rmse": 1460.05,
+      "interval_80_coverage_pct": 61.28,
+      "all_store_wape_pct": 19.96
+    }
+  }
+}

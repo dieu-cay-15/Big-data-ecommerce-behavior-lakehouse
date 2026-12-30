@@ -1,0 +1,33 @@
+{
+  "engine": "pyspark_colab",
+  "snapshot_month": "2020-04",
+  "unique_users": 9258191,
+  "chosen_k": 4,
+  "chosen_silhouette": 0.39754,
+  "k_selection": [
+    {
+      "k": 3,
+      "silhouette_pyspark": 0.42054,
+      "silhouette_score": 0.42054,
+      "davies_bouldin_index": 1.41483
+    },
+    {
+      "k": 4,
+      "silhouette_pyspark": 0.39754,
+      "silhouette_score": 0.39754,
+      "davies_bouldin_index": 1.44285
+    },
+    {
+      "k": 5,
+      "silhouette_pyspark": 0.38761,
+      "silhouette_score": 0.38761,
+      "davies_bouldin_index": 1.52468
+    },
+    {
+      "k": 6,
+      "silhouette_pyspark": 0.37995,
+      "silhouette_score": 0.37995,
+      "davies_bouldin_index": 1.38101
+    }
+  ]
+}

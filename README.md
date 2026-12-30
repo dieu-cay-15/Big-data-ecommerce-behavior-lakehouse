@@ -1,5 +1,7 @@
 # Hệ Thống Lambda Medallion Lakehouse & Machine Learning Hành Vi Thương Mại Điện Tử (411.7 Triệu Sự Kiện)
 
+[![Lakehouse CI](https://github.com/dieu-cay-15/Big-data-ecommerce-behavior-lakehouse/actions/workflows/ci.yml/badge.svg)](https://github.com/dieu-cay-15/Big-data-ecommerce-behavior-lakehouse/actions/workflows/ci.yml)
+
 Nền tảng **Lambda Medallion Lakehouse** kết hợp **Xử lý Lô (Batch Layer: `DuckDB + Polars` out-of-core cục bộ & `PySpark 3.5+` AQE trên Google Colab)**, **Xử lý Luồng Thời Gian Thực (Speed Layer: `PySpark Structured Streaming` với Watermark & Cửa sổ trượt 5 phút)** và **Hệ sinh thái 6 Mô hình Machine Learning / Dự báo chống rò rỉ dữ liệu (Leakage-Free ML & Quantile Forecasting)** trên toàn bộ **7 tháng dữ liệu thực REES46 Multi-Category Store (`10/2019 – 04/2020`, `411,709,736` dòng thô → `410,325,299` dòng sạch, `$2.01B` GMV)**.
 
 Hệ thống được thiết kế để vừa chạy mượt trên **laptop 8 GB RAM** (nhờ cơ chế tràn đĩa của DuckDB giới hạn `4 GB` và bộ mô phỏng Micro-Batch Zero-Ops không cần cài Kafka/Docker), vừa chia sẻ **cùng hợp đồng dữ liệu ZSTD Parquet** với bộ **4 Notebook PySpark trên Google Colab** để xử lý trọn vẹn quy mô 411.7 triệu dòng và trình diễn trực tiếp trên **Streamlit Dashboard 10 trang**.
@@ -41,9 +43,10 @@ flowchart LR
         M6["Dự Báo Nhu Cầu & GMV Đa Ngành (LightGBM Quantile P10/P50/P90)"]
     end
 
-    subgraph Serve["6. Trình Diễn & Kiểm Thử Tự Động"]
-        S1["Streamlit Lakehouse ML Studio (10 Trang)"]
-        S2["Pytest Suite (17/17 Test + Chốt Chặn Chống Rò Rỉ)"]
+    subgraph Serve["6. Serving API, Cloud Deploy & CI/CD"]
+        S0["FastAPI Real-Time Decisioning Microservice (:8000/docs)"]
+        S1["Streamlit Lakehouse ML Studio (11 Trang + Live API Playground)"]
+        S2["Pytest Suite (19/19 Test) + Docker Compose + GitHub Actions CI"]
     end
 
     Sources --> E1 & E2 --> DQ
@@ -51,8 +54,8 @@ flowchart LR
     DQ --> G1 & G2 & G3
     G1 & G2 --> M1 & M2 & M3 & M4 & M5
     G3 --> M6
-    AL & G1 & M1 & M2 & M3 & M4 & M5 & M6 --> S1
-    ML & Speed --> S2
+    AL & G1 & M1 & M2 & M3 & M4 & M5 & M6 --> S0 & S1
+    ML & Speed & S0 --> S2
 ```
 
 ---
@@ -112,7 +115,7 @@ Huấn luyện đồng thời trên **`14` chuỗi thời gian** (`ALL_STORE` + 
 
 ---
 
-## Hệ Thống Streamlit Dashboard 10 Trang (`app/dashboard.py`)
+## Hệ Thống Streamlit Dashboard 11 Trang (`app/dashboard.py`) & FastAPI Microservice (`src/ecom_lakehouse/api/serving.py`)
 
 1. **Tổng Quan & Dịch Chuyển COVID-19**: KPI toàn sàn (`\$2.01B` GMV), xu hướng ngày, dịch chuyển 13 ngành hàng COVID-19, Heatmap Giờ × Thứ chuẩn hóa, Ma trận Cohort Retention.
 2. **Kiểm Định Dữ Liệu & Khắc Phục Rò Rỉ**: Bảng kiểm toán DQ 7 tháng và phân tích đối chứng 5 lỗi kỹ thuật bản cũ.
@@ -124,31 +127,41 @@ Huấn luyện đồng thời trên **`14` chuỗi thời gian** (`ALL_STORE` + 
 8. **Combo Mua Kèm (`Cross-Sell Market Basket`)**: Top cặp ngành hàng `cat_l2` và công cụ tra cứu *Khách mua A → Gợi ý mua kèm B* từ `5.44M` phiên mua.
 9. **Speed Layer Streaming & Cảnh Báo Thời Gian Thực**: Trình tua lại (Micro-Batch Replay) 2,304 cửa sổ 5 phút, biểu đồ luồng kép Traffic/GMV và nhật ký 565 cảnh báo sự cố.
 10. **Dự Báo Chuỗi Thời Gian Nhu Cầu & GMV (`P10–P90`)**: Biểu đồ quạt phân vị khoảng tin cậy 80% (`[P10, P90]`), dự báo 14 ngày tới, tính đệm tồn kho an toàn (`P90 − P50`) và bảng xếp hạng WAPE theo ngành hàng.
+11. **Production API & Live Inference Playground**: Giao diện thử nghiệm trực tiếp **6 nhóm REST API** (kết nối tự động tới `FastAPI :8000` khi chạy Local/Docker và tự fallback sang `Serverless In-Process ServingEngine` trên Streamlit Community Cloud), kèm độ trễ `ms`, JSON response và lệnh `curl`.
 
 ---
 
-## Hướng Dẫn Chạy Nhanh (Cục Bộ & Google Colab)
+## Hướng Dẫn Chạy Nhanh (Cục Bộ, Docker, Cloud & Google Colab)
 
-### 1. Chạy Cục Bộ Trên Laptop 8 GB RAM
+### 1. Chạy Cục Bộ (FastAPI Serving `:8000` + Streamlit Studio `:8501`)
+
+Nhờ gói `deploy_snapshot/` gọn nhẹ (`6.95 MB` chứa trọn bộ Gold Parquet 411.7M dòng + Metrics JSON + 4 mô hình `.joblib`), bất kỳ máy nào clone repo về đều chạy được ngay **1-click** mà không cần tải `16.46 GB` dữ liệu thô:
 
 ```powershell
 # Cài đặt môi trường Python 3.12 bằng uv
 uv sync --python 3.12 --extra dev
 
-# Kiểm tra mã nguồn & chạy trọn bộ 17 bài test tự động (gồm các chốt chặn chống rò rỉ)
+# Kiểm tra mã nguồn & chạy trọn bộ 19 bài test tự động (gồm chống rò rỉ + FastAPI TestClient)
 uv run ruff check --target-version py311 src tests app
 uv run pytest -v
 
-# Các lệnh CLI huấn luyện & phân tích mở rộng
-uv run ecom smoke                              # Chạy smoke test đầu-cuối trên dữ liệu mô phỏng
-uv run ecom build-cross-sell                   # Tính bảng Cross-Sell Market Basket (Sản phẩm & cat_l2)
-uv run ecom train-cart-abandonment             # Huấn luyện dự báo bỏ giỏ hàng trong phiên
-uv run ecom run-streaming                      # Chạy Speed Layer Micro-Batch Streaming & phát hiện sự cố
-uv run ecom train-forecasting                  # Huấn luyện dự báo chuỗi thời gian Quantile P10/P50/P90
+# Khởi chạy FastAPI Real-Time Decisioning Microservice (Swagger UI tại http://127.0.0.1:8000/docs)
+uv run ecom serve-api --host 127.0.0.1 --port 8000
 
-# Khởi chạy Streamlit Lakehouse ML Studio (10 trang)
+# Khởi chạy Streamlit Lakehouse ML Studio (11 trang tại http://localhost:8501)
 uv run streamlit run app/dashboard.py
 ```
+
+### 2. Chạy Song Song Bằng Docker Compose (`API :8000` + `Dashboard :8501`)
+
+```bash
+docker compose up --build -d
+# FastAPI Swagger OpenAPI: http://localhost:8000/docs
+# Streamlit 11-Page Studio: http://localhost:8501
+```
+
+### 3. Deploy 1-Click Lên Streamlit Community Cloud
+Repo đã cấu hình sẵn `requirements.txt`, `runtime.txt` (`python-3.12`), `packages.txt` (`libgomp1`), `.streamlit/config.toml` và `deploy_snapshot/` (`6.95 MB`). Chỉ cần chọn repo `dieu-cay-15/Big-data-ecommerce-behavior-lakehouse`, nhánh `main`, Main file path `app/dashboard.py` là toàn bộ 11 trang chạy live trực tuyến ngay lập tức!
 
 ### 2. Chạy Quy Mô Đầy Đủ 411.7 Triệu Dòng Trên Google Colab (`notebooks/pyspark/`)
 

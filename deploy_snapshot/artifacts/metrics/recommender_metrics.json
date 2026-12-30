@@ -1,0 +1,161 @@
+{
+  "task": "Top-10 Next-Month Product Recommendation (Apr 2020 Holdout)",
+  "cutoff_ts": "2020-04-01 00:00:00",
+  "top_k": 10,
+  "matrix_shape": {
+    "users": 3115,
+    "items": 500
+  },
+  "eval_split": {
+    "total_eval_users": 749,
+    "warm_eval_users": 746,
+    "cold_eval_users": 3
+  },
+  "benchmarks": {
+    "global_popularity": {
+      "all_users": {
+        "n_eval_users": 749,
+        "recall@10": 0.06324,
+        "ndcg@10": 0.04464,
+        "map@10": 0.0248,
+        "hit_rate@10": 0.16822,
+        "coverage@10": 0.02,
+        "n_unique_recommended_items": 10
+      },
+      "warm_users": {
+        "n_eval_users": 746,
+        "recall@10": 0.0635,
+        "ndcg@10": 0.04482,
+        "map@10": 0.0249,
+        "hit_rate@10": 0.1689,
+        "coverage@10": 0.02,
+        "n_unique_recommended_items": 10
+      },
+      "cold_users": {
+        "n_eval_users": 3,
+        "recall@10": 0.0,
+        "ndcg@10": 0.0,
+        "map@10": 0.0,
+        "hit_rate@10": 0.0,
+        "coverage@10": 0.02,
+        "n_unique_recommended_items": 10
+      }
+    },
+    "category_popularity": {
+      "all_users": {
+        "n_eval_users": 749,
+        "recall@10": 0.08724,
+        "ndcg@10": 0.05446,
+        "map@10": 0.02982,
+        "hit_rate@10": 0.19359,
+        "coverage@10": 0.14,
+        "n_unique_recommended_items": 70
+      },
+      "warm_users": {
+        "n_eval_users": 746,
+        "recall@10": 0.08759,
+        "ndcg@10": 0.05468,
+        "map@10": 0.02994,
+        "hit_rate@10": 0.19437,
+        "coverage@10": 0.14,
+        "n_unique_recommended_items": 70
+      },
+      "cold_users": {
+        "n_eval_users": 3,
+        "recall@10": 0.0,
+        "ndcg@10": 0.0,
+        "map@10": 0.0,
+        "hit_rate@10": 0.0,
+        "coverage@10": 0.02,
+        "n_unique_recommended_items": 10
+      }
+    },
+    "implicit_svd": {
+      "all_users": {
+        "n_eval_users": 749,
+        "recall@10": 0.37969,
+        "ndcg@10": 0.29088,
+        "map@10": 0.19584,
+        "hit_rate@10": 0.65287,
+        "coverage@10": 0.802,
+        "n_unique_recommended_items": 401
+      },
+      "warm_users": {
+        "n_eval_users": 746,
+        "recall@10": 0.38121,
+        "ndcg@10": 0.29205,
+        "map@10": 0.19663,
+        "hit_rate@10": 0.6555,
+        "coverage@10": 0.802,
+        "n_unique_recommended_items": 401
+      },
+      "cold_users": {
+        "n_eval_users": 3,
+        "recall@10": 0.0,
+        "ndcg@10": 0.0,
+        "map@10": 0.0,
+        "hit_rate@10": 0.0,
+        "coverage@10": 0.02,
+        "n_unique_recommended_items": 10
+      }
+    },
+    "item_item_bm25": {
+      "all_users": {
+        "n_eval_users": 749,
+        "recall@10": 0.58411,
+        "ndcg@10": 0.40673,
+        "map@10": 0.28216,
+        "hit_rate@10": 0.8024,
+        "coverage@10": 1.0,
+        "n_unique_recommended_items": 500
+      },
+      "warm_users": {
+        "n_eval_users": 746,
+        "recall@10": 0.58645,
+        "ndcg@10": 0.40836,
+        "map@10": 0.2833,
+        "hit_rate@10": 0.80563,
+        "coverage@10": 1.0,
+        "n_unique_recommended_items": 500
+      },
+      "cold_users": {
+        "n_eval_users": 3,
+        "recall@10": 0.0,
+        "ndcg@10": 0.0,
+        "map@10": 0.0,
+        "hit_rate@10": 0.0,
+        "coverage@10": 0.02,
+        "n_unique_recommended_items": 10
+      }
+    },
+    "hybrid_bm25_svd_router": {
+      "all_users": {
+        "n_eval_users": 749,
+        "recall@10": 0.53403,
+        "ndcg@10": 0.38017,
+        "map@10": 0.26222,
+        "hit_rate@10": 0.76101,
+        "coverage@10": 0.998,
+        "n_unique_recommended_items": 499
+      },
+      "warm_users": {
+        "n_eval_users": 746,
+        "recall@10": 0.53617,
+        "ndcg@10": 0.3817,
+        "map@10": 0.26327,
+        "hit_rate@10": 0.76408,
+        "coverage@10": 0.998,
+        "n_unique_recommended_items": 499
+      },
+      "cold_users": {
+        "n_eval_users": 3,
+        "recall@10": 0.0,
+        "ndcg@10": 0.0,
+        "map@10": 0.0,
+        "hit_rate@10": 0.0,
+        "coverage@10": 0.02,
+        "n_unique_recommended_items": 10
+      }
+    }
+  }
+}

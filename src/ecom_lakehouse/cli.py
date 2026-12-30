@@ -147,6 +147,22 @@ def train_forecasting_cmd(
     train_demand_forecasting(settings, cfg, rebuild_features=rebuild_features)
 
 
+@app.command("serve-api")
+def serve_api_cmd(
+    host: str = typer.Option("127.0.0.1", help="Địa chỉ host lắng nghe của FastAPI."),
+    port: int = typer.Option(8000, help="Cổng lắng nghe của FastAPI."),
+    data_root: Path | None = typer.Option(None, help="Ghi đè thư mục DATA_ROOT."),
+) -> None:
+    """Khởi chạy FastAPI Real-Time Decisioning & Lakehouse Serving Microservice (/docs)."""
+    import uvicorn
+
+    from ecom_lakehouse.api.serving import create_api_app
+
+    api_app = create_api_app(data_root=data_root)
+    console.print(f"[bold green]🚀 FastAPI Serving Microservice đang chạy tại http://{host}:{port}/docs[/bold green]")
+    uvicorn.run(api_app, host=host, port=port)
+
+
 @app.command("train-all")
 def train_all_cmd(
     rebuild_features: bool = typer.Option(False, help="Tạo lại toàn bộ bảng đặc trưng trước khi huấn luyện."),

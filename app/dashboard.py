@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import json
+import os
+import sys
 from pathlib import Path
 from typing import Any
 
+import httpx
 import joblib
 import pandas as pd
 import plotly.express as px
@@ -11,7 +14,17 @@ import plotly.graph_objects as go
 import polars as pl
 import streamlit as st
 
-from ecom_lakehouse.config import load_settings
+_SRC_DIR = Path(__file__).resolve().parents[1] / "src"
+if str(_SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(_SRC_DIR))
+
+from ecom_lakehouse.api.serving import (  # noqa: E402
+    BasketRecommendRequest,
+    CartSessionRequest,
+    PurchasePropensityRequest,
+    ServingEngine,
+)
+from ecom_lakehouse.config import load_settings  # noqa: E402
 
 st.set_page_config(
     page_title="Lakehouse & ML Hành Vi Thương Mại Điện Tử",
@@ -70,6 +83,11 @@ def load_recommender_model(path_str: str):
     return joblib.load(p)
 
 
+@st.cache_resource
+def get_serving_engine_cached(data_root_str: str) -> ServingEngine:
+    return ServingEngine(data_root=Path(data_root_str))
+
+
 def _fmt_compact(value: float, prefix: str = "") -> str:
     abs_v = abs(value)
     if abs_v >= 1_000_000_000:
@@ -106,6 +124,7 @@ def main() -> None:
             "8. Combo Mua Kèm (Cross-Sell Market Basket)",
             "9. Speed Layer Streaming & Cảnh Báo Thời Gian Thực",
             "10. Dự Báo Chuỗi Thời Gian Nhu Cầu & GMV (P10–P90)",
+            "11. Production API & Live Inference Playground",
         ],
     )
 
@@ -114,7 +133,7 @@ def main() -> None:
         "**Kiến trúc**: Lambda Medallion Lakehouse  \n"
         "- Batch & ML: DuckDB + Polars + LightGBM  \n"
         "- Cloud & Stream: PySpark 3.5 Structured Streaming  \n"
-        "- Không rò rỉ mục tiêu & thời gian"
+        "- Serving: FastAPI + Docker + Cloud Ready"
     )
 
     gold = settings.gold_dir
@@ -146,8 +165,10 @@ def main() -> None:
         render_cross_sell_page(gold)
     elif page.startswith("9."):
         render_streaming_page(gold, metrics_dir)
-    else:
+    elif page.startswith("10."):
         render_forecasting_page(gold, metrics_dir)
+    else:
+        render_api_playground_page(settings.data_root)
 
 
 def render_executive_page(gold: Path, daily_df: pd.DataFrame) -> None:
@@ -1157,6 +1178,176 @@ def render_forecasting_page(gold: Path, metrics_dir: Path) -> None:
             st.plotly_chart(fig_cm, use_container_width=True)
         with col_c2:
             st.dataframe(cm, use_container_width=True, hide_index=True)
+
+
+def _call_api_or_local(
+    endpoint: str,
+    method: str,
+    payload: dict[str, Any] | None,
+    api_base: str,
+    use_http: bool,
+    local_engine: ServingEngine,
+) -> tuple[dict[str, Any], str]:
+    if use_http:
+        try:
+            url = f"{api_base}{endpoint}"
+            resp = httpx.post(url, json=payload, timeout=2.0) if method == "POST" else httpx.get(url, timeout=2.0)
+            resp.raise_for_status()
+            return resp.json(), f"HTTP {method} {url}"
+        except Exception:
+            pass
+
+    if endpoint == "/v1/cart-abandonment/score" and payload is not None:
+        return local_engine.score_cart_abandonment(CartSessionRequest(**payload)), "Serverless In-Process ServingEngine"
+    if endpoint == "/v1/purchase-propensity/score" and payload is not None:
+        return local_engine.score_purchase_propensity(PurchasePropensityRequest(**payload)), "Serverless In-Process ServingEngine"
+    if endpoint == "/v1/recommend/basket" and payload is not None:
+        return local_engine.recommend_for_basket(BasketRecommendRequest(**payload)), "Serverless In-Process ServingEngine"
+    return local_engine.health(), "Serverless In-Process ServingEngine"
+
+
+def render_api_playground_page(data_root: Path) -> None:
+    st.title("Production FastAPI Microservice & Live Inference Playground")
+    st.caption(
+        "Kiểm thử trực tiếp tầng Serving API thời gian thực: tự động kết nối tới `FastAPI (:8000)` khi chạy Local/Docker "
+        "và tự động chuyển sang `Serverless In-Process ServingEngine` khi triển khai trên Streamlit Community Cloud."
+    )
+
+    api_base = os.environ.get("FASTAPI_URL", "http://127.0.0.1:8000").rstrip("/")
+    local_engine = get_serving_engine_cached(str(data_root))
+
+    http_alive = False
+    health_data: dict[str, Any] = {}
+    try:
+        r_h = httpx.get(f"{api_base}/health", timeout=0.6)
+        if r_h.status_code == 200:
+            http_alive = True
+            health_data = r_h.json()
+    except Exception:
+        http_alive = False
+    if not health_data:
+        health_data = local_engine.health()
+
+    h1, h2, h3, h4 = st.columns(4)
+    h1.metric("Trạng Thái Serving", "🟢 FastAPI Live" if http_alive else "⚡ Serverless Engine")
+    h2.metric("Mô Hình .joblib Đã Nạp", f"{len(health_data.get('loaded_models', []))}/3")
+    h3.metric("Bảng Gold Sẵn Sàng", f"{health_data.get('gold_tables_available', 0)}")
+    h4.metric("Swagger OpenAPI", f"{api_base}/docs" if http_alive else "In-Process Mode")
+
+    tab_ca, tab_pp, tab_rec = st.tabs([
+        "1. Cart Abandonment & Voucher Decision",
+        "2. Purchase Propensity & Expected LTV",
+        "3. Basket Recommender & Cross-Sell 5.44M",
+    ])
+
+    with tab_ca:
+        c_in1, c_in2, c_in3 = st.columns(3)
+        cart_p = c_in1.number_input("Giá Trị Giỏ Hàng ($)", min_value=5.0, max_value=10000.0, value=349.0, step=10.0)
+        avg_vp = c_in1.number_input("Giá Trung Bình Đã Xem ($)", min_value=5.0, max_value=10000.0, value=210.0, step=10.0)
+        v_cnt = c_in2.slider("Số Lượt Xem Trước Khi Thêm Giỏ", 0, 50, 7)
+        rm_cnt = c_in2.slider("Số Lần Xóa Giỏ (remove_from_cart)", 0, 15, 2)
+        dur_s = c_in3.slider("Thời Lượng Phiên Tới Lúc Cart (giây)", 5, 1800, 240)
+        cat_s = c_in3.selectbox("Ngành Hàng Giỏ (cat_l1)", ["electronics", "appliances", "computers", "apparel", "construction", "sport"])
+
+        ca_payload = {
+            "views_before_cart": v_cnt,
+            "unique_products_before_cart": max(1, min(v_cnt, 4)),
+            "session_duration_to_cart_sec": float(dur_s),
+            "remove_events_before_cart": rm_cnt,
+            "cart_price": float(cart_p),
+            "avg_viewed_price_before_cart": float(avg_vp),
+            "event_hour": 21,
+            "event_dow": 5,
+            "cat_l1": cat_s,
+        }
+        ca_res, ca_transport = _call_api_or_local(
+            "/v1/cart-abandonment/score", "POST", ca_payload, api_base, http_alive, local_engine
+        )
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Xác Suất Bỏ Giỏ", f"{ca_res['abandonment_probability']*100:.1f}%", delta=ca_res["risk_tier"])
+        m2.metric("Quyết Định Tự Động", ca_res["recommended_action"])
+        m3.metric("Ngân Sách Voucher ($)", f"${ca_res['voucher_budget_usd']:.2f}")
+        m4.metric("Độ Trễ Suy Luận", f"{ca_res['latency_ms']:.2f} ms")
+        st.caption(f"Luồng thực thi: `{ca_transport}` | Lợi nhuận ròng kỳ vọng cứu được: **${ca_res['expected_rescued_net_profit_usd']:.2f}**")
+
+        col_j1, col_j2 = st.columns(2)
+        with col_j1:
+            st.markdown("**cURL Request**")
+            st.code(
+                f"curl -X POST {api_base}/v1/cart-abandonment/score \\\n"
+                f"  -H 'Content-Type: application/json' \\\n"
+                f"  -d '{json.dumps(ca_payload)}'",
+                language="bash",
+            )
+        with col_j2:
+            st.markdown("**JSON Response**")
+            st.json(ca_res)
+
+    with tab_pp:
+        p1, p2, p3 = st.columns(3)
+        rec_buy = p1.slider("Số Ngày Từ Đơn Mua Cuối", 1, 180, 14)
+        p_90 = p1.slider("Số Đơn Mua 90 Ngày Qua", 0, 30, 3)
+        gmv_90 = p2.number_input("Tổng Chi Tiêu 90 Ngày ($)", min_value=0.0, max_value=50000.0, value=960.0, step=50.0)
+        c_30 = p2.slider("Số Lần Thêm Giỏ 30 Ngày", 0, 40, 6)
+        v_30 = p3.slider("Số Lượt Xem 30 Ngày", 1, 200, 38)
+        p_cat = p3.selectbox("Danh Mục Ưa Thích", ["electronics", "computers", "appliances", "apparel", "construction"])
+
+        pp_payload = {
+            "days_since_last_event": float(min(rec_buy, 3)),
+            "days_since_last_cart": float(min(rec_buy, 5)),
+            "days_since_last_purchase": float(rec_buy),
+            "events_7d": max(2, v_30 // 3),
+            "events_30d": v_30 + c_30 + max(1, p_90 // 2),
+            "events_90d": (v_30 + c_30) * 2 + p_90,
+            "views_30d": v_30,
+            "carts_30d": c_30,
+            "purchases_30d": max(0, p_90 // 2),
+            "purchases_90d": p_90,
+            "gmv_90d": float(gmv_90),
+            "avg_price_viewed_30d": round(float(gmv_90 / max(1, p_90)) if p_90 > 0 else 250.0, 2),
+            "top_cat_l1": p_cat,
+        }
+        pp_res, pp_transport = _call_api_or_local(
+            "/v1/purchase-propensity/score", "POST", pp_payload, api_base, http_alive, local_engine
+        )
+        r1, r2, r3, r4 = st.columns(4)
+        r1.metric("Xác Suất Mua 30 Ngày", f"{pp_res['purchase_probability_30d']*100:.1f}%")
+        r2.metric("Expected LTV 30 Ngày", f"${pp_res['expected_ltv_30d_usd']:.2f}")
+        r3.metric("Trần Chi Phí CAC (20%)", f"${pp_res['max_profitable_cac_usd']:.2f}")
+        r4.metric("Chiến Dịch Đề Xuất", pp_res["recommended_campaign"])
+        st.caption(f"Luồng thực thi: `{pp_transport}` | Độ trễ: `{pp_res['latency_ms']:.2f} ms` | Bộ ước lượng LTV: `{pp_res['ltv_estimator']}`")
+        st.json(pp_res)
+
+    with tab_rec:
+        seed_choices: dict[str, int] = {}
+        if local_engine.cross_prod_df is not None and not local_engine.cross_prod_df.empty:
+            top_seeds = local_engine.cross_prod_df[["product_a", "cat_l1_a", "cat_l2_a", "brand_a", "price_a"]].drop_duplicates("product_a").head(40)
+            for r in top_seeds.itertuples(index=False):
+                seed_choices[f"{int(r.product_a)} | {r.cat_l1_a}.{r.cat_l2_a} | {r.brand_a} (${float(r.price_a):.0f})"] = int(r.product_a)
+        if not seed_choices:
+            seed_choices = {"1005212 | construction.tools | samsung ($171)": 1005212, "1005100 | electronics.smartphone | samsung ($142)": 1005100}
+
+        picked_lbls = st.multiselect(
+            "Chọn Sản Phẩm Đang Có Trong Giỏ Hàng (Seed Basket)",
+            options=list(seed_choices.keys()),
+            default=list(seed_choices.keys())[:2],
+        )
+        rec_payload = {"seed_product_ids": [seed_choices[k] for k in picked_lbls], "top_k": 6}
+        rec_res, rec_transport = _call_api_or_local(
+            "/v1/recommend/basket", "POST", rec_payload, api_base, http_alive, local_engine
+        )
+        st.caption(f"Luồng thực thi: `{rec_transport}` | Route: `{rec_res['hybrid_route']}` | Độ trễ: `{rec_res['latency_ms']:.2f} ms`")
+        rc1, rc2 = st.columns(2)
+        with rc1:
+            st.markdown("**Combo Mua Kèm Thực Tế (Từ 5.44M Phiên Mua)**")
+            if rec_res["cross_sell_bundles"]:
+                st.dataframe(pd.DataFrame(rec_res["cross_sell_bundles"]), use_container_width=True, hide_index=True)
+            else:
+                st.info("Chưa có cặp mua kèm trực tiếp cho giỏ này — chuyển sang Hybrid Cold-Start bên phải.")
+        with rc2:
+            st.markdown("**Gợi Ý Hybrid Item-Item BM25 / Cold-Start Router**")
+            if rec_res["hybrid_recommendations"]:
+                st.dataframe(pd.DataFrame(rec_res["hybrid_recommendations"]), use_container_width=True, hide_index=True)
 
 
 if __name__ == "__main__":

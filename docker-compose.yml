@@ -1,0 +1,27 @@
+services:
+  api:
+    build: .
+    container_name: ecom-lakehouse-api
+    command: ["ecom", "serve-api", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      - DATA_ROOT=/app/deploy_snapshot
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  dashboard:
+    build: .
+    container_name: ecom-lakehouse-dashboard
+    command: ["streamlit", "run", "app/dashboard.py", "--server.address=0.0.0.0", "--server.port=8501", "--server.headless=true"]
+    environment:
+      - DATA_ROOT=/app/deploy_snapshot
+      - FASTAPI_URL=http://api:8000
+    ports:
+      - "8501:8501"
+    depends_on:
+      api:
+        condition: service_healthy

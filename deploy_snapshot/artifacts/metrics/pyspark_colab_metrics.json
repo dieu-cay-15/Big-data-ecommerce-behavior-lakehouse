@@ -1,0 +1,125 @@
+{
+  "engine": "pyspark_colab",
+  "n_months_loaded": 7,
+  "als_cutoff": "2020-04-01 00:00:00",
+  "kmeans_best_k": 4,
+  "kmeans_best_silhouette": 0.39754,
+  "kmeans_k_selection": [
+    {
+      "k": 3,
+      "silhouette_pyspark": 0.42054,
+      "silhouette_score": 0.42054,
+      "davies_bouldin_index": 1.41483
+    },
+    {
+      "k": 4,
+      "silhouette_pyspark": 0.39754,
+      "silhouette_score": 0.39754,
+      "davies_bouldin_index": 1.44285
+    },
+    {
+      "k": 5,
+      "silhouette_pyspark": 0.38761,
+      "silhouette_score": 0.38761,
+      "davies_bouldin_index": 1.52468
+    },
+    {
+      "k": 6,
+      "silhouette_pyspark": 0.37995,
+      "silhouette_score": 0.37995,
+      "davies_bouldin_index": 1.38101
+    }
+  ],
+  "als_warm_recall_at_10": 0.0817,
+  "als_warm_hit_rate_at_10": 0.1032,
+  "gbt_oot_pr_auc": 0.20583,
+  "gbt_oot_roc_auc": 0.81886,
+  "lgbm_oot_pr_auc": 0.20586,
+  "lgbm_oot_roc_auc": 0.82872,
+  "gbt_feature_importances": [
+    {
+      "feature": "days_since_last_cart",
+      "importance": 0.26156
+    },
+    {
+      "feature": "days_since_last_event",
+      "importance": 0.13345
+    },
+    {
+      "feature": "days_since_last_purchase",
+      "importance": 0.10686
+    },
+    {
+      "feature": "unique_products_90d",
+      "importance": 0.10373
+    },
+    {
+      "feature": "personal_cvr_90d",
+      "importance": 0.08202
+    },
+    {
+      "feature": "purchases_90d",
+      "importance": 0.06536
+    },
+    {
+      "feature": "carts_30d",
+      "importance": 0.05326
+    },
+    {
+      "feature": "events_30d",
+      "importance": 0.05021
+    },
+    {
+      "feature": "net_carts_90d",
+      "importance": 0.04557
+    },
+    {
+      "feature": "unique_cat_l2_90d",
+      "importance": 0.0326
+    },
+    {
+      "feature": "gmv_90d",
+      "importance": 0.02111
+    },
+    {
+      "feature": "events_per_session",
+      "importance": 0.0129
+    },
+    {
+      "feature": "events_7d",
+      "importance": 0.00949
+    },
+    {
+      "feature": "momentum_7d_90d",
+      "importance": 0.00701
+    },
+    {
+      "feature": "purchases_30d",
+      "importance": 0.00429
+    },
+    {
+      "feature": "max_price_90d",
+      "importance": 0.00313
+    },
+    {
+      "feature": "sessions_90d",
+      "importance": 0.00239
+    },
+    {
+      "feature": "avg_real_price_90d",
+      "importance": 0.00208
+    },
+    {
+      "feature": "views_7d",
+      "importance": 0.00181
+    },
+    {
+      "feature": "views_90d",
+      "importance": 0.00105
+    },
+    {
+      "feature": "events_90d",
+      "importance": 0.00013
+    }
+  ]
+}

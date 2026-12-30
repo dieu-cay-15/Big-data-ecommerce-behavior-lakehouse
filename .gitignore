@@ -22,6 +22,10 @@ data/
 duckdb_tmp/
 colab_bundle/
 
+# Allow lightweight portable Gold/Metrics/Models snapshot (~7.2 MB) for Cloud & Docker deploy
+!deploy_snapshot/
+!deploy_snapshot/**
+
 # Notebooks checkpoints
 .ipynb_checkpoints/
 
