@@ -27,8 +27,10 @@ def build_cross_sell_marts(
     silver_glob = (settings.silver_dir / "year_month=*" / "*.parquet").as_posix()
 
     con = duckdb.connect()
-    con.execute(f"SET threads = {settings.duckdb_threads};")
-    con.execute(f"SET memory_limit = '{settings.duckdb_memory_limit}';")
+    threads = settings.duckdb_threads or int(cfg.duckdb.get("threads", 4))
+    mem_limit = settings.duckdb_memory_limit or str(cfg.duckdb.get("memory_limit", "4GB"))
+    con.execute(f"SET threads = {threads};")
+    con.execute(f"SET memory_limit = '{mem_limit}';")
 
     product_query = f"""
     WITH session_items AS (

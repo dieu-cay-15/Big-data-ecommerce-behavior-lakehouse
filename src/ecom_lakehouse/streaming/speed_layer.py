@@ -163,8 +163,10 @@ def run_speed_layer_streaming(
     silver_glob = (settings.silver_dir / "year_month=*" / "*.parquet").as_posix()
 
     con = duckdb.connect()
-    con.execute(f"SET threads = {settings.duckdb_threads};")
-    con.execute(f"SET memory_limit = '{settings.duckdb_memory_limit}';")
+    threads = settings.duckdb_threads or int(cfg.duckdb.get("threads", 4))
+    mem_limit = settings.duckdb_memory_limit or str(cfg.duckdb.get("memory_limit", "4GB"))
+    con.execute(f"SET threads = {threads};")
+    con.execute(f"SET memory_limit = '{mem_limit}';")
 
     where_clause = ""
     if focus_dates:

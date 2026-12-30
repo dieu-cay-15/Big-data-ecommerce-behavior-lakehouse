@@ -47,8 +47,10 @@ def build_daily_category_kpis(settings: RuntimeSettings) -> pd.DataFrame:
     settings.ensure_dirs()
     silver_glob = (settings.silver_dir / "year_month=*" / "*.parquet").as_posix()
     con = duckdb.connect()
-    con.execute(f"SET threads = {settings.duckdb_threads};")
-    con.execute(f"SET memory_limit = '{settings.duckdb_memory_limit}';")
+    threads = settings.duckdb_threads or 4
+    mem_limit = settings.duckdb_memory_limit or "4GB"
+    con.execute(f"SET threads = {threads};")
+    con.execute(f"SET memory_limit = '{mem_limit}';")
 
     query = f"""
     WITH clean AS (

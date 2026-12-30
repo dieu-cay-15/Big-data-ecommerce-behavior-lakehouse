@@ -37,8 +37,10 @@ def build_cart_abandonment_dataset(
     months_sql = ", ".join(f"'{m}'" for m in year_months)
 
     con = duckdb.connect()
-    con.execute(f"SET threads = {settings.duckdb_threads};")
-    con.execute(f"SET memory_limit = '{settings.duckdb_memory_limit}';")
+    threads = settings.duckdb_threads or int(cfg.duckdb.get("threads", 4))
+    mem_limit = settings.duckdb_memory_limit or str(cfg.duckdb.get("memory_limit", "4GB"))
+    con.execute(f"SET threads = {threads};")
+    con.execute(f"SET memory_limit = '{mem_limit}';")
 
     query = f"""
     WITH cart_sessions AS (
