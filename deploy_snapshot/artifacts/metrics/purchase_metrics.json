@@ -1,72 +1,84 @@
 {
-  "engine": "pyspark_colab_plus_lightgbm",
-  "n_train_rows": 800000,
-  "n_test_rows": 500000,
-  "max_feature_psi": 1.1092,
+  "engine": "pyspark_full100_plus_two_stage_lightgbm",
+  "n_train_population_rows": 16669269,
+  "n_train_buyers_full100": 527126,
+  "n_test_rows": 8961807,
+  "max_feature_psi": 5.9934,
+  "expected_ltv_two_stage": {
+    "n_train_buyers": 527126,
+    "n_test_buyers": 301871,
+    "cond_gmv_rmse": 1403.97,
+    "cond_gmv_mae": 426.03,
+    "cond_gmv_r2": 0.0592,
+    "top_10pct_gmv_captured_by_prob": 59.37,
+    "top_10pct_gmv_captured_by_eltv": 60.01,
+    "top_20pct_gmv_captured_by_prob": 74.5,
+    "top_20pct_gmv_captured_by_eltv": 74.68
+  },
   "test_apr2020_oot": {
     "lightgbm_calibrated": {
-      "pr_auc": 0.20586,
-      "roc_auc": 0.82872,
-      "brier_score": 0.02956,
-      "lift_at_10pct": 4.958,
-      "buyers_captured_top10pct": 0.4958,
+      "pr_auc": 0.1991,
+      "roc_auc": 0.82288,
+      "brier_score": 0.02971,
+      "lift_at_10pct": 4.927,
+      "buyers_captured_top10pct": 0.4927,
       "calibration_bins": [
         {
-          "mean_pred": 0.015,
-          "fraction_pos": 0.0221,
-          "count": 468495
+          "mean_pred": 0.0175,
+          "fraction_pos": 0.0203,
+          "count": 8213099
         },
         {
-          "mean_pred": 0.1418,
-          "fraction_pos": 0.1517,
-          "count": 20157
+          "mean_pred": 0.1384,
+          "fraction_pos": 0.1259,
+          "count": 465671
         },
         {
-          "mean_pred": 0.2408,
-          "fraction_pos": 0.2342,
-          "count": 5868
+          "mean_pred": 0.2315,
+          "fraction_pos": 0.203,
+          "count": 148298
         },
         {
-          "mean_pred": 0.3418,
-          "fraction_pos": 0.3068,
-          "count": 2696
+          "mean_pred": 0.337,
+          "fraction_pos": 0.2745,
+          "count": 72283
         },
         {
-          "mean_pred": 0.4439,
-          "fraction_pos": 0.3699,
-          "count": 1268
+          "mean_pred": 0.4501,
+          "fraction_pos": 0.3366,
+          "count": 26780
         },
         {
-          "mean_pred": 0.545,
-          "fraction_pos": 0.4252,
-          "count": 682
+          "mean_pred": 0.5603,
+          "fraction_pos": 0.4164,
+          "count": 14892
         },
         {
-          "mean_pred": 0.6401,
-          "fraction_pos": 0.5161,
-          "count": 465
+          "mean_pred": 0.6582,
+          "fraction_pos": 0.4712,
+          "count": 9230
         },
         {
-          "mean_pred": 0.7354,
-          "fraction_pos": 0.622,
-          "count": 246
+          "mean_pred": 0.7539,
+          "fraction_pos": 0.5147,
+          "count": 5735
         },
         {
-          "mean_pred": 0.8525,
-          "fraction_pos": 0.7089,
-          "count": 79
+          "mean_pred": 0.8756,
+          "fraction_pos": 0.6131,
+          "count": 4141
         },
         {
-          "mean_pred": 0.9412,
-          "fraction_pos": 0.75,
-          "count": 44
+          "mean_pred": 0.9664,
+          "fraction_pos": 0.7241,
+          "count": 1678
         }
       ]
     },
     "logistic_regression": {
-      "pr_auc": 0.18342,
-      "roc_auc": 0.80628,
-      "brier_score": 0.03003
+      "pr_auc": 0.16808,
+      "roc_auc": 0.78641,
+      "brier_score": 0.03068
     },
     "pyspark_gbt": {
       "pr_auc": 0.20583,

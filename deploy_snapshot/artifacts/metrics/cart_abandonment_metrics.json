@@ -1,41 +1,40 @@
 {
-  "engine": "pyspark_colab_plus_lightgbm",
+  "engine": "pyspark_full100_plus_lightgbm",
   "leakage_checks_passed": true,
-  "n_train_sessions": 250000,
-  "n_val_sessions": 97943,
-  "n_test_sessions": 109367,
+  "n_train_population_sessions": 7492708,
+  "n_test_sessions": 1825591,
   "test_apr2020_oot": {
     "logistic_regression": {
-      "pr_auc": 0.602,
-      "roc_auc": 0.5409,
-      "brier_score": 0.2556
+      "pr_auc": 0.59815,
+      "roc_auc": 0.53246,
+      "brier_score": 0.25126
     },
     "lightgbm_calibrated": {
-      "pr_auc": 0.64951,
-      "roc_auc": 0.59342,
-      "brier_score": 0.24467
+      "pr_auc": 0.64341,
+      "roc_auc": 0.59043,
+      "brier_score": 0.24496
     }
   },
   "top_5_shap_features": [
     {
       "feature": "session_duration_to_cart_sec",
-      "mean_abs_shap": 0.28291
+      "mean_abs_shap": 0.24981
     },
     {
       "feature": "cat_l1",
-      "mean_abs_shap": 0.18769
+      "mean_abs_shap": 0.15222
+    },
+    {
+      "feature": "views_before_cart",
+      "mean_abs_shap": 0.14396
     },
     {
       "feature": "cart_price",
-      "mean_abs_shap": 0.13726
+      "mean_abs_shap": 0.12898
     },
     {
       "feature": "event_dow",
-      "mean_abs_shap": 0.09551
-    },
-    {
-      "feature": "event_hour",
-      "mean_abs_shap": 0.07241
+      "mean_abs_shap": 0.08595
     }
   ]
 }

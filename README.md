@@ -5,7 +5,7 @@
 
 Nền tảng **Lambda Medallion Lakehouse** kết hợp **Xử lý Lô (Batch Layer: `DuckDB + Polars` out-of-core cục bộ & `PySpark 3.5+` AQE trên Google Colab)**, **Xử lý Luồng Thời Gian Thực (Speed Layer: `PySpark Structured Streaming` với Watermark & Cửa sổ trượt 5 phút)** và **Hệ sinh thái 6 Mô hình Machine Learning / Dự báo chống rò rỉ dữ liệu (Leakage-Free ML & Quantile Forecasting)** trên toàn bộ **7 tháng dữ liệu thực REES46 Multi-Category Store (`10/2019 – 04/2020`, `411,709,736` dòng thô → `410,325,299` dòng sạch, `$2.01B` GMV)**.
 
-Hệ thống được thiết kế để vừa chạy mượt trên **laptop 8 GB RAM** (nhờ cơ chế tràn đĩa của DuckDB giới hạn `4 GB` và bộ mô phỏng Micro-Batch Zero-Ops không cần cài Kafka/Docker), vừa chia sẻ **cùng hợp đồng dữ liệu ZSTD Parquet** với bộ **4 Notebook PySpark trên Google Colab** để xử lý trọn vẹn quy mô 411.7 triệu dòng và trình diễn trực tiếp trên **Streamlit Dashboard 10 trang**.
+Hệ thống được thiết kế để vừa chạy mượt trên **laptop 8 GB RAM** (nhờ cơ chế tràn đĩa của DuckDB giới hạn `4 GB` và bộ mô phỏng Micro-Batch Zero-Ops không cần cài Kafka/Docker), vừa chia sẻ **cùng hợp đồng dữ liệu ZSTD Parquet** với bộ **4 Notebook PySpark trên Google Colab** để xử lý trọn vẹn quy mô 411.7 triệu dòng và trình diễn trực tiếp trên **FastAPI Microservice (`:8000`) & Streamlit Dashboard 11 trang (`:8501`)**.
 
 ---
 
@@ -30,15 +30,15 @@ flowchart LR
     end
 
     subgraph Gold["4. Tầng Gold & Feature Store Chống Rò Rỉ"]
-        G1["25+ Bảng Gold Parquet (KPI, Cohort, COVID-19, Độ Co Giãn Giá)"]
+        G1["31 Bảng Gold Parquet + 7 DQ JSON (KPI, Cohort, COVID-19, Độ Co Giãn Giá)"]
         G2["Đặc Trưng Cấp User (7d/30d/90d) & Cấp Phiên (<= first_cart_ts)"]
         G3["Panel Chuỗi Thời Gian Ngày × 13 Ngành Hàng (213 Ngày)"]
     end
 
-    subgraph ML["5. Hệ Sinh Thái 6 Mô Hình ML & Phân Tích"]
-        M1["RFM K-Means (9.26M Users) & Ma Trận Chuyển Dịch"]
-        M2["Purchase Propensity (GBT + LightGBM) & Two-Stage Expected LTV"]
-        M3["In-Session Cart Abandonment (109.4K Phiên OOT)"]
+    subgraph ML["5. Hệ Sinh Thái 6 Mô Hình ML & Phân Tích (100% Toàn Dân)"]
+        M1["RFM K-Means 3 Mốc (9.26M Users) & Migration Matrix Toàn Dân"]
+        M2["Purchase Propensity & Two-Stage Expected LTV (8.96M Users OOT)"]
+        M3["In-Session Cart Abandonment (1.83M Phiên OOT)"]
         M4["Hệ Gợi Ý Lai (PySpark ALS + Item-Item BM25 + SVD)"]
         M5["Cross-Sell Market Basket (5.44M Phiên Mua)"]
         M6["Dự Báo Nhu Cầu & GMV Đa Ngành (LightGBM Quantile P10/P50/P90)"]
@@ -47,7 +47,7 @@ flowchart LR
     subgraph Serve["6. Serving API, Cloud Deploy & CI/CD"]
         S0["FastAPI Real-Time Decisioning Microservice (:8000/docs)"]
         S1["Streamlit Lakehouse ML Studio (11 Trang + Live API Playground)"]
-        S2["Pytest Suite (19/19 Test) + Docker Compose + GitHub Actions CI"]
+        S2["Pytest Suite (20/20 Test) + Docker Compose + GitHub Actions CI"]
     end
 
     Sources --> E1 & E2 --> DQ
@@ -86,21 +86,23 @@ Phát lại luồng `32,337,488` sự kiện thực (`\$124.39M` GMV, `2,304` c�
   - `FLASH_SALE_GMV_SURGE` (**`76` cửa sổ**, Z-score `>= 3σ`): Bắt đợt bùng nổ Mega-Sale ngày `16–17/11/2019` (`185,163` đơn, `\$57.77M` GMV/ngày).
   - `BOT_TRAFFIC_BURST` (**`37` cửa sổ**): Phát hiện các đợt bot cào dữ liệu tốc độ cao theo thời gian thực.
 
-### 3. Phân Khúc Khách Hàng RFM K-Means (`9,258,191` Khách Hàng Duy Nhất — Cửa Sổ 90 Ngày)
-- Chọn `k = 4` (`Silhouette = 0.39754`, `Davies-Bouldin = 1.44285`):
-  - **`1_Champions_VIP`**: `333,891` users (**`3.61%`**) tạo ra **`\$619.02M` (`68.84%` tổng GMV)**, chi tiêu TB `\$1,853.94` (`5.94` đơn).
-  - **`2_Regular_Buyers`**: `773,175` users (`8.35%`) tạo ra `\$279.97M` (`31.13%` GMV).
-  - **`3_High_Intent_Browsers`**: `5,340,385` users (`57.68%`) & **`4_At_Risk_Dormant`**: `2,810,740` users (`30.36%`).
+### 3. Phân Khúc Khách Hàng RFM K-Means 3 Mốc Thực & Ma Trận Chuyển Dịch 100% Toàn Dân (`9,258,191` Khách Hàng)
+- Chọn `k = 4` (`Silhouette = 0.39754`, `Davies-Bouldin = 1.44285`) và chấm điểm **100% toàn dân (0 lấy mẫu)** trên cả 3 mốc chụp 90 ngày thực:
+  - **`2019-12`**: `7,856,339` khách hàng (`\$846.90M` GMV) | **`2020-02`**: `9,240,377` khách hàng (`\$936.62M` GMV) | **`2020-04`**: **`9,258,191` khách hàng** (`\$899.24M` GMV; nhóm `1_Champions_VIP` chiếm `11.66%` người dùng tạo ra `99.77%` GMV trên mô hình K-Means toàn dân).
+- **Ma trận chuyển dịch phân khúc toàn dân (`segment_migration.parquet`, gồm cả `5_Churned_Inactive`)**:
+  - Giai đoạn `2019-12 -> 2020-02` (`7,856,339` users): tỷ lệ giữ chân `1_Champions_VIP` đạt **`55.78%`** (`22.19%` sang `5_Churned_Inactive`).
+  - Giai đoạn giãn cách COVID-19 `2020-02 -> 2020-04` (`9,240,377` users): tỷ lệ giữ chân `1_Champions_VIP` giảm còn **`47.64%`** (`28.20%` sang `5_Churned_Inactive`).
 
-### 4. Dự Báo Mua Hàng 30 Ngày Tới, Two-Stage Expected LTV & Bỏ Giỏ Hàng Trong Phiên (OOT `04/2020`)
+### 4. Dự Báo Mua Hàng 30 Ngày Tới, Two-Stage Expected LTV & Bỏ Giỏ Hàng Trong Phiên (100% Toàn Dân OOT `04/2020`)
 
-| Bài Toán & Mô Hình (Kiểm Định Out-of-Time Tháng 04/2020) | Quy Mô OOT Test | PR-AUC | ROC-AUC | Brier Score | Điểm Nhấn Kinh Doanh |
+| Bài Toán & Mô Hình (Kiểm Định Out-of-Time Tháng 04/2020 — 0 Lấy Mẫu) | Quy Mô OOT Test | PR-AUC | ROC-AUC | Brier Score | Điểm Nhấn Kinh Doanh |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **Purchase Propensity** — Logistic Regression (Baseline) | `500,000` users | `0.1834` | `0.8063` | `0.0300` | Mô hình tuyến tính chuẩn đối chiếu |
+| **Purchase Propensity** — Logistic Regression (Baseline) | **`8,961,807` users (100%)** | `0.1681` | `0.7864` | `0.0307` | Mô hình tuyến tính đối chiếu trên toàn bộ dân số OOT |
 | **Purchase Propensity** — PySpark MLlib GBTClassifier | `500,000` users | `0.2058` | `0.8189` | — | Huấn luyện phân tán trên 3 cửa sổ 90 ngày |
-| **Purchase Propensity — Calibrated LightGBM** | **`500,000` users** | **`0.2059`** | **`0.8287`** | **`0.0296`** | **Lift Top-10% = `4.96x`** (bắt `49.6%` người mua; ROI mô phỏng `562%`) |
-| **Cart Abandonment** — Logistic Regression (Baseline) | `109,367` phiên | `0.6020` | `0.5409` | `0.2556` | Dự báo ngay tại thời điểm `first_cart_ts` |
-| **Cart Abandonment — Calibrated LightGBM** | **`109,367` phiên** | **`0.6495`** | **`0.5934`** | **`0.2447`** | Ngưỡng `0.60` đạt `Precision = 67.2%`, bảo vệ **`\$1.64M` GMV giỏ rủi ro** |
+| **Purchase Propensity — Calibrated LightGBM** | **`8,961,807` users (100%)** | **`0.1991`** | **`0.8229`** | **`0.0297`** | **Lift Top-10% = `4.93x`** (bắt `49.27%` người mua, `\$94.82M` = `59.37%` GMV) |
+| **Two-Stage Expected LTV (`P(mua) × E[GMV \| mua]`)** | **`8,961,807` users (100%)** | — | — | — | Huấn luyện Stage-2 trên `527,126` người mua thật; **Top-10% bắt `\$95.84M` (`60.01%` GMV, `+\$1.02M` so với xếp theo `P(mua)`)** |
+| **Cart Abandonment** — Logistic Regression (Baseline) | **`1,825,591` phiên (100%)** | `0.5982` | `0.5325` | `0.2513` | Dự báo ngay tại thời điểm `first_cart_ts` (0 rò rỉ tương lai) |
+| **Cart Abandonment — Calibrated LightGBM** | **`1,825,591` phiên (100%)** | **`0.6434`** | **`0.5904`** | **`0.2450`** | Ngưỡng `0.60` đạt `Precision = 65.7%` (`\$26.69M` GMV giỏ rủi ro); ngưỡng `0.70` đạt **`Precision = 88.4%`** (`\$6.32M` GMV) |
 
 ### 5. Hệ Gợi Ý Sản Phẩm & Phân Tích Giỏ Hàng Mua Kèm (`Cross-Sell Market Basket`)
 - **PySpark MLlib Implicit ALS** (`6,468,096` cặp tương tác log-decay, `593,085` users, `232,491` sản phẩm): `Warm Recall@10 = 0.0817` | `Warm HitRate@10 = 0.1032` (kết hợp bộ định tuyến Cold-Start & Item-Item BM25 cục bộ).
@@ -120,11 +122,11 @@ Huấn luyện đồng thời trên **`14` chuỗi thời gian** (`ALL_STORE` + 
 
 1. **Tổng Quan & Dịch Chuyển COVID-19**: KPI toàn sàn (`\$2.01B` GMV), xu hướng ngày, dịch chuyển 13 ngành hàng COVID-19, Heatmap Giờ × Thứ chuẩn hóa, Ma trận Cohort Retention.
 2. **Kiểm Định Dữ Liệu & Khắc Phục Rò Rỉ**: Bảng kiểm toán DQ 7 tháng và phân tích đối chứng 5 lỗi kỹ thuật bản cũ.
-3. **Phân Khúc Khách Hàng & Chuyển Dịch**: Biểu đồ Pareto `9.26M` users, chọn số cụm Silhouette vs. Davies-Bouldin, hồ sơ cụm & Migration Matrix.
-4. **Dự Báo Mua Hàng & Giám Sát Drift**: Đánh giá OOT `04/2020`, SHAP Top 12, đường cong hiệu chỉnh xác suất, mô phỏng ROI (`P(mua)` vs `Two-Stage Expected LTV`) và kiểm toán PSI Drift (`Max PSI = 1.109`).
+3. **Phân Khúc Khách Hàng & Chuyển Dịch**: Biểu đồ Pareto 3 mốc chụp thực (`2019-12`, `2020-02`, `2020-04`), chọn số cụm Silhouette vs. Davies-Bouldin, hồ sơ cụm & Ma trận chuyển dịch 100% toàn dân (`7.86M` & `9.24M` users).
+4. **Dự Báo Mua Hàng & Giám Sát Drift**: Đánh giá 100% toàn dân OOT `04/2020` (`8,961,807` users), SHAP Top 12, đường cong hiệu chỉnh xác suất, mô phỏng ROI chuyển đổi trực tiếp giữa `P(mua)` và `Two-Stage Expected LTV` (`+\$1.02M` GMV ở Top-10%) cùng kiểm toán PSI Drift COVID-19 (`Max PSI = 5.993` trên `top_cat_l1_cvr_prior`).
 5. **Demo Hệ Thống Gợi Ý Sản Phẩm**: Tab **PySpark ALS 7 Tháng Thực**, kiểm tra khách hàng Warm và mô phỏng giỏ hàng Cold-Start trực tiếp.
 6. **Độ Co Giãn Giá & Chiến Lược Thương Hiệu**: Ma trận hiệu suất thương hiệu, phễu chuyển đổi qua 5 phân khúc giá trên `385,082` sản phẩm và danh sách cơ hội Flash Sale.
-7. **Dự Báo Bỏ Giỏ Hàng Trong Phiên**: Yếu tố SHAP gây bỏ giỏ và thanh trượt đánh đổi ngưỡng kích hoạt popup voucher giữ chân (`109,367` phiên OOT).
+7. **Dự Báo Bỏ Giỏ Hàng Trong Phiên**: Yếu tố SHAP gây bỏ giỏ và thanh trượt đánh đổi ngưỡng kích hoạt popup voucher giữ chân trên `1,825,591` phiên giỏ hàng OOT thực.
 8. **Combo Mua Kèm (`Cross-Sell Market Basket`)**: Top cặp ngành hàng `cat_l2` và công cụ tra cứu *Khách mua A → Gợi ý mua kèm B* từ `5.44M` phiên mua.
 9. **Speed Layer Streaming & Cảnh Báo Thời Gian Thực**: Trình tua lại (Micro-Batch Replay) 2,304 cửa sổ 5 phút, biểu đồ luồng kép Traffic/GMV và nhật ký 565 cảnh báo sự cố.
 10. **Dự Báo Chuỗi Thời Gian Nhu Cầu & GMV (`P10–P90`)**: Biểu đồ quạt phân vị khoảng tin cậy 80% (`[P10, P90]`), dự báo 14 ngày tới, tính đệm tồn kho an toàn (`P90 − P50`) và bảng xếp hạng WAPE theo ngành hàng.
@@ -136,13 +138,13 @@ Huấn luyện đồng thời trên **`14` chuỗi thời gian** (`ALL_STORE` + 
 
 ### 1. Chạy Cục Bộ (FastAPI Serving `:8000` + Streamlit Studio `:8501`)
 
-Nhờ gói `deploy_snapshot/` gọn nhẹ (`6.95 MB` chứa trọn bộ Gold Parquet 411.7M dòng + Metrics JSON + 4 mô hình `.joblib`), bất kỳ máy nào clone repo về đều chạy được ngay **1-click** mà không cần tải `16.46 GB` dữ liệu thô:
+Nhờ gói `deploy_snapshot/` gọn nhẹ (`8.4 MB` chứa trọn bộ 31 bảng Gold Parquet + 7 báo cáo DQ + 6 Metrics JSON + 4 mô hình `.joblib` huấn luyện từ 411.7M dòng thực), bất kỳ máy nào clone repo về đều chạy được ngay **1-click** mà không cần tải `16.46 GB` dữ liệu thô:
 
 ```powershell
 # Cài đặt môi trường Python 3.12 bằng uv
 uv sync --python 3.12 --extra dev
 
-# Kiểm tra mã nguồn & chạy trọn bộ 19 bài test tự động (gồm chống rò rỉ + FastAPI TestClient)
+# Kiểm tra mã nguồn & chạy trọn bộ 20 bài test tự động (gồm chống rò rỉ + FastAPI TestClient + 11 trang Streamlit)
 uv run ruff check --target-version py311 src tests app
 uv run pytest -v
 
@@ -163,9 +165,9 @@ docker compose up --build -d
 
 ### 3. Deploy 1-Click Lên Streamlit Community Cloud
 - **Link Live Public**: [https://bigdata-ecommerce-lakehouse.streamlit.app/](https://bigdata-ecommerce-lakehouse.streamlit.app/) *(nếu mạng nội bộ chặn tên miền `*.streamlit.app`, hãy mở qua 4G/VPN hoặc chạy cục bộ bằng Docker Compose)*
-- Repo đã cấu hình sẵn `requirements.txt`, `runtime.txt` (`python-3.12`), `packages.txt` (`libgomp1`), `.streamlit/config.toml` và `deploy_snapshot/` (`6.95 MB`). Chỉ cần chọn repo `dieu-cay-15/Big-data-ecommerce-behavior-lakehouse`, nhánh `main`, Main file path `app/dashboard.py` là toàn bộ 11 trang chạy live trực tuyến ngay lập tức!
+- Repo đã cấu hình sẵn `requirements.txt`, `runtime.txt` (`python-3.12`), `packages.txt` (`libgomp1`), `.streamlit/config.toml` và `deploy_snapshot/` (`8.4 MB`). Chỉ cần chọn repo `dieu-cay-15/Big-data-ecommerce-behavior-lakehouse`, nhánh `main`, Main file path `app/dashboard.py` là toàn bộ 11 trang chạy live trực tuyến ngay lập tức!
 
-### 2. Chạy Quy Mô Đầy Đủ 411.7 Triệu Dòng Trên Google Colab (`notebooks/pyspark/`)
+### 4. Chạy Quy Mô Đầy Đủ 411.7 Triệu Dòng Trên Google Colab (`notebooks/pyspark/`)
 
 - `00_colab_end_to_end_runner.ipynb`: **Notebook 1-Click Master** chạy trọn luồng từ tải streaming REES46 → Silver ZSTD Parquet → Gold Marts → RFM K-Means → ALS & GBT/LightGBM → Cross-Sell & Cart Abandonment → PySpark Structured Streaming & Quantile Forecasting.
 - `01_pyspark_bronze_to_silver.ipynb`: ETL Bronze → Silver (`pigz` + `BroadcastHashJoin`) & cổng DQ.
@@ -192,8 +194,9 @@ ecommerce-behavior-lakehouse/
 │   ├── models/                         # RFM K-Means, Purchase + Expected LTV, Hybrid RecSys, Cart Abandonment, Quantile Forecasting
 │   ├── colab_sync.py                   # Trình sinh & kiểm định tự động 4 notebook PySpark Colab + 1 notebook EDA
 │   └── cli.py                          # Giao diện dòng lệnh Typer (`ecom`)
+├── deploy_snapshot/                    # Snapshot gọn nhẹ 8.4 MB (31 Gold Parquets + 7 DQ JSONs + 4 .joblib Models từ 411.7M dòng)
 ├── notebooks/                          # 4 notebook PySpark Colab + 1 notebook Local EDA
-├── app/dashboard.py                    # Ứng dụng Streamlit Lakehouse ML Studio (10 trang tiếng Việt)
-├── tests/                              # 17 bài kiểm thử pytest (DQ, chống rò rỉ user/session/time-series, streaming, notebook)
+├── app/dashboard.py                    # Ứng dụng Streamlit Lakehouse ML Studio (11 trang tiếng Việt)
+├── tests/                              # 20 bài kiểm thử pytest (DQ, chống rò rỉ, FastAPI TestClient, 11 trang Streamlit, streaming)
 └── pyproject.toml                      # Cấu hình phụ thuộc, ruff & pytest
 ```

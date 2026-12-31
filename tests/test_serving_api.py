@@ -53,6 +53,7 @@ def test_fastapi_decisioning_endpoints_on_deploy_snapshot() -> None:
     assert r_ca.status_code == 200
     ca = r_ca.json()
     assert 0.0 <= ca["abandonment_probability"] <= 1.0
+    assert ca["model_engine"] == "lightgbm_isotonic_joblib"
     assert ca["recommended_action"] in {
         "POPUP_VOUCHER_10PCT",
         "POPUP_FREE_SHIPPING_5PCT",
@@ -76,6 +77,7 @@ def test_fastapi_decisioning_endpoints_on_deploy_snapshot() -> None:
     pp = r_pp.json()
     assert 0.0 <= pp["purchase_probability_30d"] <= 1.0
     assert pp["expected_ltv_30d_usd"] >= 0.0
+    assert pp["ltv_estimator"] == "two_stage_lgbm_regressor"
 
     # 4. Basket Recommender + Cross-Sell 5.44M & ALS Lookup
     r_rec = client.post("/v1/recommend/basket", json={"seed_product_ids": [1005212], "top_k": 5})
@@ -100,3 +102,34 @@ def test_fastapi_decisioning_endpoints_on_deploy_snapshot() -> None:
     assert r_st.status_code == 200
     st_data = r_st.json()
     assert st_data["returned_alerts"] == 5
+
+
+def test_all_11_streamlit_pages_render_on_deploy_snapshot() -> None:
+    from streamlit.testing.v1 import AppTest
+
+    repo_root = Path(__file__).resolve().parents[1]
+    snapshot_dir = repo_root / "deploy_snapshot"
+    app_path = repo_root / "app" / "dashboard.py"
+
+    at = AppTest.from_file(str(app_path), default_timeout=30)
+    at.run()
+    assert len(at.exception) == 0
+
+    at.sidebar.text_input[0].set_value(str(snapshot_dir)).run()
+    assert len(at.exception) == 0
+
+    pages = list(at.sidebar.radio[0].options)
+    assert len(pages) == 11
+    for p_label in pages:
+        at.sidebar.radio[0].set_value(p_label).run()
+        assert len(at.exception) == 0, f"Streamlit exception on {p_label}: {at.exception}"
+        if p_label.startswith("4."):
+            metric_vals = [m.value for m in at.metric]
+            assert "0.1991" in metric_vals
+            assert "0.8229" in metric_vals
+        elif p_label.startswith("7."):
+            metric_vals = [m.value for m in at.metric]
+            assert "1,825,591" in metric_vals
+        elif p_label.startswith("11."):
+            captions = " ".join(c.value for c in at.caption)
+            assert "two_stage_lgbm_regressor" in captions
